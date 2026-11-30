@@ -19,6 +19,10 @@ sys.path.insert(0, str(HERE))
 OUT_ROOT = HERE.parent / 'output'
 LOG_DIR = OUT_ROOT / 'logs'
 PRESETS = ['夕焼け', '夜空', '青空', 'くもり', '桜']
+# 仕上がり（pipeline.MODES）。時間は RTX4090 の実測（レーン3）
+MODE_LABELS = [('quality', '高品質（1コマ約0.13秒）'),
+               ('standard', '標準（約1.6倍速い・速い動きで手足が少し遅れることがある）'),
+               ('fast', '速い（約2倍速い・速い動きで手足が遅れやすい）')]
 log = logging.getLogger('silhouette')
 
 
@@ -60,7 +64,7 @@ class App:
         self.root = root
         self.log_path = log_path
         root.title('シルエット仕上げ（PC版）')
-        root.geometry('640x720')
+        root.geometry('660x800')
         f = ttk.Frame(root, padding=14)
         f.pack(fill='both', expand=True)
 
@@ -84,6 +88,17 @@ class App:
         ttk.Label(f, text='3. 歌詞（1行ずつ・空でもOK）', font=('Yu Gothic UI', 11, 'bold')).pack(anchor='w')
         self.lyrics = tk.Text(f, height=10, font=('Yu Gothic UI', 10))
         self.lyrics.pack(fill='both', expand=True, pady=(2, 10))
+
+        ttk.Label(f, text='4. 仕上げの設定', font=('Yu Gothic UI', 11, 'bold')).pack(anchor='w')
+        row = ttk.Frame(f)
+        row.pack(fill='x', pady=(2, 10))
+        self.keep_mic = tk.BooleanVar(value=False)
+        ttk.Checkbutton(row, text='マイクを残す（マイク・スタンド・ポップガードも黒く残す）', variable=self.keep_mic).pack(side='left')
+        row = ttk.Frame(f)
+        row.pack(fill='x', pady=(0, 10))
+        ttk.Label(row, text='仕上がり:').pack(side='left')
+        self.mode = tk.StringVar(value=MODE_LABELS[0][1])
+        ttk.Combobox(row, textvariable=self.mode, values=[l for _, l in MODE_LABELS], state='readonly', width=48).pack(side='left', padx=(6, 0))
 
         self.go = ttk.Button(f, text='仕上げる', command=self.start)
         self.go.pack(fill='x', ipady=6)
@@ -161,9 +176,10 @@ class App:
         self.go.configure(state='disabled')
         for b in self.open_buttons:
             b.configure(state='disabled')
-        threading.Thread(target=self.work, args=(src, img_path, lines, self.preset.get()), daemon=True).start()
+        mode = next(k for k, l in MODE_LABELS if l == self.mode.get())
+        threading.Thread(target=self.work, args=(src, img_path, lines, self.preset.get(), mode, self.keep_mic.get()), daemon=True).start()
 
-    def work(self, src, img_path, lines, preset):
+    def work(self, src, img_path, lines, preset, mode='quality', keep_mic=False):
         t0 = time.time()
         log.info('開始: 動画=%s（%.1fMB） 背景=%s 歌詞=%d行 出力=%s', src, pathlib.Path(src).stat().st_size / 1e6,
                  img_path or preset, len(lines), self.out_dir)
@@ -193,7 +209,7 @@ class App:
                     left = f'（残り約{int(el / p * (1 - p) / 60) + 1}分）'
                 self.say(f'{label.get(stage, stage)}… {p:.0%}{left}', p)
 
-            pipeline.run(src, self.out_dir, preset, img, lines, progress)  # 歌詞の時刻・コマ数・時間は pipeline がログに出す
+            pipeline.run(src, self.out_dir, preset, img, lines, progress, mode=mode, keep_mic=keep_mic)  # 歌詞の時刻・コマ数・時間は pipeline がログに出す
             self.say(f'できました。{self.out_dir}', 1)
             self.ui(lambda: [b.configure(state='normal') for b in self.open_buttons])
         except Exception as e:

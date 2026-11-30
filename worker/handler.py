@@ -5,7 +5,8 @@
     "video_url": "R2 の署名付きGET（https）",
     "outputs": { "tate": "R2 の署名付きPUT", "yoko": "R2 の署名付きPUT" },
     "background": { "preset": "夕焼け|夜空|青空|くもり|桜" } または { "image_url": "R2 の署名付きGET" },
-    "lyrics": ["1行目", ...] }
+    "lyrics": ["1行目", ...],
+    "mode": "quality|standard|fast"（省略時 quality）, "keep_mic": true|false（省略時 false） }
   { "warmup": true } … モデルを読み込んで待機させるだけ
 
 出力: { ok, duration, stats, lyrics_lines } / 失敗時 { ok: false, error }
@@ -74,11 +75,15 @@ def handler(job):
             img = cv2.cvtColor(raw, cv2.COLOR_BGR2RGB)
         preset = bg.get('preset') if bg.get('preset') in PRESETS else '夕焼け'
         lyrics = [str(l).strip()[:100] for l in (inp.get('lyrics') or []) if str(l).strip()][:MAX_LINES]
+        mode = inp.get('mode') or 'quality'
+        if mode not in pipeline.MODES:
+            raise ValueError(f'仕上がりの指定が違います: {mode}')
+        keep_mic = inp.get('keep_mic') is True
 
         def progress(stage, p):
             runpod.serverless.progress_update(job, {'stage': stage, 'progress': round(p, 3)})
 
-        res = pipeline.run(str(src), work / 'out', preset, img, lyrics, progress)
+        res = pipeline.run(str(src), work / 'out', preset, img, lyrics, progress, mode=mode, keep_mic=keep_mic)
         outputs = inp.get('outputs') or {}
         for name, path in res['files'].items():
             if name in outputs:

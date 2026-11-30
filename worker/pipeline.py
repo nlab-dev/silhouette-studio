@@ -27,6 +27,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
+import props
 from align import align_lyrics
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -311,18 +312,28 @@ def birefnet(x, size, on=lambda f: None):
     return torch.cat(out)
 
 
-def sam2_chunk(x, seed, size, on=lambda f: None):
-    """x: prep() の出力 / seed: 先頭コマの人物の形(bool, numpy) / on: 進み具合(0..1)。各コマの人物らしさ(0..1)を GPU 上の (N,高さ,幅) で返す"""
+def sam2_chunk(x, seed, size, on=lambda f: None, boxes=()):
+    """x: prep() の出力 / seed: 先頭コマの人物の形(bool, numpy) / on: 進み具合(0..1)
+    boxes: 先頭コマのマイク類の枠（「マイクを残す」のとき。props.detect の結果）。人とは別の物として一緒に追いかける。
+    戻り値: (人物らしさ, マイク類らしさ or None)。どちらも GPU 上の (N,高さ,幅)、0..1"""
     pred = load()['sam2']
-    out = [None] * len(x)
+    out, props_out = [None] * len(x), [None] * len(x)
     with torch.inference_mode(), torch.autocast(DEV, dtype=torch.bfloat16):
         st = pred.init_state(video_path=(x, *size))  # load() で差し替えた読み込み口に、コマをそのまま渡す
         pred.add_new_mask(st, frame_idx=0, obj_id=1, mask=seed)
-        for fi, _, logits in pred.propagate_in_video(st):
-            out[fi] = torch.sigmoid(logits[0, 0].float())
+        for j, b in enumerate(boxes):
+            pred.add_new_points_or_box(st, frame_idx=0, obj_id=2 + j, box=b)
+        for fi, ids, logits in pred.propagate_in_video(st):
+            p = torch.sigmoid(logits[:, 0].float())
+            ids = list(ids)
+            out[fi] = p[ids.index(1)]
+            if len(ids) > 1:
+                props_out[fi] = p[[n for n, o in enumerate(ids) if o != 1]].amax(0)
             on(sum(o is not None for o in out) / len(x))
         pred.reset_state(st)
-    return torch.stack([o if o is not None else torch.zeros(size, device=DEV) for o in out])
+    zero = torch.zeros(size, device=DEV)
+    person = torch.stack([o if o is not None else zero for o in out])
+    return person, (torch.stack([o if o is not None else zero for o in props_out]) if len(boxes) else None)
 
 
 def between(p, idx, n):
@@ -345,12 +356,15 @@ def fill_holes(on):
 
 
 # ---------- 本体 ----------
-def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lambda stage, p: None, mode='quality'):
-    """mode: 'quality'（高品質・既定）/ 'standard'（標準）/ 'fast'（速い）。中身は MODES"""
+def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lambda stage, p: None, mode='quality', keep_mic=False):
+    """mode: 'quality'（高品質・既定）/ 'standard'（標準）/ 'fast'（速い）。中身は MODES
+    keep_mic: マイク・スタンド・ポップガードも人と一緒に黒く残す（worker/props.py）"""
     cfg = MODES[mode]
     assert cfg['res'] == 1024 or not cfg['sam2_step'], 'SAM2 は 1024 の入力しか受けない'
     t_start = time.time()
     load()
+    if keep_mic:
+        props.load(DEV)
     out_dir = pathlib.Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     info = probe(src)
@@ -359,6 +373,7 @@ def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lam
     sw, sh = round(info['w'] * k / 2) * 2, round(info['h'] * k / 2) * 2
     total = max(1, int(dur * fps))
 
+    log.info('設定: 仕上がり=%s / マイクを残す=%s', mode, keep_mic)
     log.info('入力: %s (%dx%d, %.2ffps, %.1f秒, 音=%s) → 計算用 %dx%d / 背景=%s / 歌詞%d行',
              pathlib.Path(src).name, info['w'], info['h'], fps, dur, info['audio'], sw, sh,
              '画像' if bg_image is not None else preset, len(lyrics))
@@ -432,7 +447,13 @@ def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lam
         prob = between(birefnet(sub(bi), (sh, sw), lambda f: at(0, f)), bi, n)
         if sstep:
             seed = prev_mask.astype(bool) if overlap else (prob[0] > 0.5).cpu().numpy()
-            prob = (prob + between(sam2_chunk(sub(si), seed, (sh, sw), lambda f: at(1, f)), si, n)) / 2
+            boxes = props.detect(chunk[0], person=seed) if keep_mic else ()
+            if keep_mic:
+                log.info('マイク類: %dコマ目で%d個見つけた', start, len(boxes))
+            person, prop = sam2_chunk(sub(si), seed, (sh, sw), lambda f: at(1, f), boxes)
+            prob = (prob + between(person, si, n)) / 2
+            if prop is not None:  # マイク類は人の形に重ねて黒くする（人物らしさの計算には混ぜない）
+                prob = torch.maximum(prob, between(prop, si, n))
         del x
         # 1=人物 / 0=背景 / 2=迷う（前のコマのまま）。GPU で判定して区切りごとにまとめて受け取る
         state = torch.where(prob > 0.65, 1, torch.where(prob < 0.35, 0, 2)).to(torch.uint8).cpu().numpy()
@@ -476,10 +497,11 @@ if __name__ == '__main__':
     ap.add_argument('--bg-image')
     ap.add_argument('--lyrics', help='歌詞のテキストファイル（1行ずつ）')
     ap.add_argument('--mode', default='quality', choices=list(MODES))
+    ap.add_argument('--keep-mic', action='store_true', help='マイク類も黒く残す')
     a = ap.parse_args()
     img = cv2.cvtColor(cv2.imread(a.bg_image), cv2.COLOR_BGR2RGB) if a.bg_image else None
     lines = [l.strip() for l in pathlib.Path(a.lyrics).read_text(encoding='utf-8').splitlines() if l.strip()] if a.lyrics else []
-    res = run(a.video, a.out, a.bg, img, lines, progress=lambda s, p: print(f'{s} {p:.0%}', flush=True), mode=a.mode)
+    res = run(a.video, a.out, a.bg, img, lines, progress=lambda s, p: print(f'{s} {p:.0%}', flush=True), mode=a.mode, keep_mic=a.keep_mic)
     print(json.dumps({k: v for k, v in res.items() if k != 'timed'}, ensure_ascii=False, indent=1))
     for l in res['timed']:
         print(f"{l['start']:6.1f}-{l['end']:6.1f} {l['text']}")

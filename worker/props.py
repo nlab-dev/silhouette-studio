@@ -9,7 +9,7 @@ import torch
 from PIL import Image
 
 DINO_REPO = 'IDEA-Research/grounding-dino-base'
-PROMPT = 'a microphone. a microphone stand. a pop filter.'
+PROMPT = 'a microphone. a microphone stand. a round mesh screen.'  # ポップガードは「a pop filter」より「丸い網の板」の方がよく見つかる（試験で 0.72）
 BOX_TH, TEXT_TH = 0.30, 0.25
 _M = {}
 
@@ -23,9 +23,22 @@ def load(dev='cuda'):
     return _M
 
 
+def near_person(box, person, margin=0.25):
+    """枠が人の近く（人を囲む枠を上下左右に margin 割だけ広げた範囲）に掛かっているか。
+    マイクは人のすぐそばにある。離れた柱や椅子の見間違いを捨てるため"""
+    ys, xs = np.nonzero(person)
+    if len(xs) == 0:
+        return False
+    px0, px1, py0, py1 = xs.min(), xs.max(), ys.min(), ys.max()
+    mx, my = (px1 - px0) * margin, (py1 - py0) * margin
+    x0, y0, x1, y1 = box
+    return x1 >= px0 - mx and x0 <= px1 + mx and y1 >= py0 - my and y0 <= py1 + my
+
+
 @torch.no_grad()
-def detect(rgb, max_boxes=4):
-    """rgb: HxWx3 uint8。戻り値: [(x0, y0, x1, y1), ...]（画素単位・信頼度の高い順）。
+def detect(rgb, person=None, max_boxes=4):
+    """rgb: HxWx3 uint8 / person: 同じ大きさの人の形(bool)。渡すと人の近くの枠だけ残す。
+    戻り値: [(x0, y0, x1, y1), ...]（画素単位・信頼度の高い順）。
 
     人の体を丸ごと囲む大きすぎる枠（画面の半分以上）は、マイクの見間違いとして捨てる。
     """
@@ -39,6 +52,8 @@ def detect(rgb, max_boxes=4):
     for box, score in sorted(zip(r['boxes'].tolist(), r['scores'].tolist()), key=lambda x: -x[1]):
         x0, y0, x1, y1 = box
         if (x1 - x0) * (y1 - y0) > 0.5 * w * h:
+            continue
+        if person is not None and not near_person(box, person):
             continue
         boxes.append((max(0, x0), max(0, y0), min(w - 1, x1), min(h - 1, y1)))
         if len(boxes) >= max_boxes:

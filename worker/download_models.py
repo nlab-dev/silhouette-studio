@@ -14,4 +14,9 @@ from transformers import AutoModelForImageSegmentation, pipeline as hf_pipeline 
 # BiRefNet は外部のモデル定義コードを使うので、中身を確認した版に固定する（pipeline.BIREFNET_REV）
 AutoModelForImageSegmentation.from_pretrained(pipeline.BIREFNET_REPO, revision=pipeline.BIREFNET_REV, trust_remote_code=True)
 hf_pipeline('automatic-speech-recognition', model=pipeline.WHISPER_REPO)
+# 「マイクを残す」用（worker/props.py）
+from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor  # noqa: E402
+import props  # noqa: E402
+AutoProcessor.from_pretrained(props.DINO_REPO)
+AutoModelForZeroShotObjectDetection.from_pretrained(props.DINO_REPO)
 print('models ready:', sorted(p.name for p in pathlib.Path(pipeline.MODEL_DIR).iterdir()))
