@@ -15,7 +15,7 @@ const OUTPUTS = [
 const MIME = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4', 'video/webm'].find((t) => MediaRecorder.isTypeSupported(t));
 
 const $ = (id) => document.getElementById(id);
-const VERSION = '4'; // 公開するたびに上げる（画面で新旧を見分けるため）
+const VERSION = '5'; // 公開するたびに上げる（画面で新旧を見分けるため）
 $('ver').textContent = `版 ${VERSION}`;
 const setStatus = (msg, warn = false) => { $('status').textContent = msg; $('status').className = warn ? 'warn' : ''; };
 const setProgress = (v) => { $('prog').hidden = v == null; if (v != null) $('prog').value = v; };
@@ -171,7 +171,9 @@ async function render(video, actx, timed, debug) {
   const near = new Uint8Array(gw * gh), hit = new Uint8Array(gw * gh);
   const luma = new Uint8Array(sw * sh);
   const on = new Uint8Array(sw * sh), seen = new Uint8Array(sw * sh), queue = new Int32Array(sw * sh);
-  const stats = { frames: 0, ms: 0 }, samples = [];
+  const keep = new Uint8Array(sw * sh), last = new Uint8Array(sw * sh);
+  let emaP = -1, emaB = -1;
+  const stats = { frames: 0, ms: 0, flicker: 0 }, samples = [];
   let nextSample = video.duration / SAMPLES / 2;
   const frame = (now) => {
     if (video.ended) return;
@@ -189,8 +191,11 @@ async function render(video, actx, timed, debug) {
       if (m[i] > 0.3) hit[((i / sw / C) | 0) * gw + (((i % sw) / C) | 0)] = 1;
     }
     const pAvg = ps / (pn || 1), bAvg = bs / (bn || 1);
-    const backlit = pn > 0 && bAvg - pAvg > 50;
-    const dark = (pAvg + bAvg) / 2;
+    // 1コマごとに判定すると切り替わってチラつくので、明るさは数秒分をならしてから判定する
+    if (pn) { emaP = emaP < 0 ? pAvg : emaP * 0.95 + pAvg * 0.05; emaB = emaB < 0 ? bAvg : emaB * 0.95 + bAvg * 0.05; }
+    // 逆光＝人物がほぼ真っ黒。白い壁の前で人物が少し暗いだけ（照明あり）の動画は逆光扱いしない
+    const backlit = emaP >= 0 && emaP < 60 && emaB - emaP > 60;
+    const dark = (emaP + emaB) / 2;
     // 人物のマスを上下左右1マス広げた範囲＝「人物の近く」（離れた暗い家具や窓枠は拾わない）
     for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) {
       let v = 0;
@@ -201,14 +206,24 @@ async function render(video, actx, timed, debug) {
       near[y * gw + x] = v;
     }
     // 半透明は作らない（モヤの原因）。AIが人と判断した所＋逆光なら「人物の近くの暗い画素」を黒にし、内側の穴も埋める
+    // チラつき対策: 自信がはっきりしている所だけ切り替え、迷っている所(0.35〜0.65)は前のコマのままにする
     for (let i = 0; i < m.length; i++) {
       const isNear = near[((i / sw / C) | 0) * gw + (((i % sw) / C) | 0)];
-      on[i] = m[i] > 0.5 || (backlit && isNear && luma[i] < dark) ? 1 : 0;
+      const v = m[i] > 0.65 ? 1 : m[i] < 0.35 ? 0 : keep[i];
+      keep[i] = v;
+      on[i] = v || (backlit && isNear && luma[i] < dark) ? 1 : 0;
     }
     r.close();
     fillHoles(on, sw, sh, seen, queue);
     const a = img.data;
-    for (let i = 0; i < on.length; i++) a[i * 4 + 3] = on[i] * 255;
+    let changed = 0;
+    for (let i = 0; i < on.length; i++) {
+      if (on[i] !== last[i]) changed++;
+      last[i] = on[i];
+      a[i * 4 + 3] = on[i] * 255;
+    }
+    const flicker = (changed / on.length) * 100; // 前のコマから入れ替わった画素の割合(%)
+    stats.flicker += flicker;
     maskCtx.putImageData(img, 0, 0);
     const t = video.currentTime;
     const line = timed.find((l) => t >= l.start && t < l.end);
@@ -221,7 +236,7 @@ async function render(video, actx, timed, debug) {
     const ms = performance.now() - t0;
     stats.frames++; stats.ms += ms;
     if (debug && t >= nextSample) {
-      samples.push({ t, src: snap(segCv), out: snap(outs[0].cv), backlit, pAvg, bAvg, ms });
+      samples.push({ t, src: snap(segCv), out: snap(outs[0].cv), backlit, pAvg, bAvg, ms, flicker });
       nextSample += video.duration / SAMPLES;
     }
     setProgress(t / video.duration);
@@ -238,7 +253,7 @@ async function render(video, actx, timed, debug) {
   for (const o of outs) o.rec.stop();
   seg.close();
   const results = await Promise.all(outs.map(async (o) => ({ ...o, blob: await o.done })));
-  return { results, samples, info: { vw, vh, dur: video.duration, fps: stats.frames / video.duration, ms: stats.ms / (stats.frames || 1) } };
+  return { results, samples, info: { vw, vh, dur: video.duration, fps: stats.frames / video.duration, ms: stats.ms / (stats.frames || 1), flicker: stats.flicker / (stats.frames || 1) } };
 }
 
 // ---- 比較画像（不具合を伝える用）----
@@ -255,7 +270,7 @@ async function makeSheet(samples, info) {
   const c = cv.getContext('2d');
   c.fillStyle = '#222'; c.fillRect(0, 0, cv.width, cv.height);
   c.fillStyle = '#fff'; c.font = `16px ${FONT}`;
-  c.fillText(`各組 左=元の動画 右=完成  元${info.vw}x${info.vh} ${info.dur.toFixed(1)}秒  処理${info.fps.toFixed(1)}コマ/秒 平均${info.ms.toFixed(0)}ms`, G, 24);
+  c.fillText(`各組 左=元の動画 右=完成  元${info.vw}x${info.vh} ${info.dur.toFixed(1)}秒  処理${info.fps.toFixed(1)}コマ/秒 平均${info.ms.toFixed(0)}ms ちらつき${info.flicker.toFixed(2)}% 版${VERSION}`, G, 24);
   c.fillText(navigator.userAgent.slice(0, 150), G, 48);
   samples.forEach((s, i) => {
     const x = G + (i % PER) * (BW * 2 + G * 2), y = TOP + Math.floor(i / PER) * (BH + LH + G);
@@ -264,7 +279,7 @@ async function makeSheet(samples, info) {
       c.drawImage(img, x + k * (BW + G / 2) + (BW - w) / 2, y + (BH - h) / 2, w, h);
     }
     c.fillStyle = '#fff'; c.font = `13px ${FONT}`;
-    c.fillText(`${s.t.toFixed(1)}秒 逆光:${s.backlit ? 'はい' : 'いいえ'} 明るさ 人${s.pAvg | 0}/背景${s.bAvg | 0} ${s.ms | 0}ms`, x, y + BH + 22);
+    c.fillText(`${s.t.toFixed(1)}秒 逆光:${s.backlit ? 'はい' : 'いいえ'} 人${s.pAvg | 0}/背景${s.bAvg | 0} ${s.ms | 0}ms ちらつき${s.flicker.toFixed(1)}%`, x, y + BH + 22);
   });
   return new Promise((r) => cv.toBlob(r, 'image/jpeg', 0.85));
 }
