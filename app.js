@@ -1,22 +1,12 @@
-import { alignLyrics } from './align.js';
-import { fillHoles } from './mask.js';
-
-const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3';
-const TF = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.min.js';
-// 髪・顔・体・服を見分ける版（約16MB）。軽い通話用の版より、服や髪の縁が安定する
-const SEG_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite';
-// shortcut: whisper-base は軽い(約80MB)が歌声の聞き取りは粗い。ずれが多ければ whisper-small（約250MB・遅い）に上げる
-const ASR_MODEL = 'onnx-community/whisper-base_timestamped'; // 単語ごとの時刻が取れる版
-const SEG_SIZE = 640; // 輪郭を計算する画像の長辺。大きいほど輪郭がきれいだが重い
+// 処理はクラウドGPU（functions/api/ 経由で RunPod）。この画面は送る・待つ・受け取るだけ
 const FONT = '"Hiragino Maru Gothic ProN", "Hiragino Sans", "Yu Gothic", sans-serif';
 const OUTPUTS = [
-  { label: '縦（TikTok・Instagram・YouTubeショート・X）', name: 'tate', w: 1080, h: 1920 },
-  { label: '横（YouTube・X）', name: 'yoko', w: 1920, h: 1080 },
+  { label: '縦（TikTok・Instagram・YouTubeショート・X）', name: 'tate' },
+  { label: '横（YouTube・X）', name: 'yoko' },
 ];
-const MIME = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4', 'video/webm'].find((t) => MediaRecorder.isTypeSupported(t));
 
 const $ = (id) => document.getElementById(id);
-const VERSION = '8'; // 公開するたびに上げる（画面で新旧を見分けるため）
+const VERSION = '9'; // 公開するたびに上げる（画面で新旧を見分けるため）
 $('ver').textContent = `版 ${VERSION}`;
 const setStatus = (msg, warn = false) => { $('status').textContent = msg; $('status').className = warn ? 'warn' : ''; };
 const setProgress = (v) => { $('prog').hidden = v == null; if (v != null) $('prog').value = v; };
@@ -94,212 +84,13 @@ export async function hasLocation(blob) {
   return false;
 }
 
-// ---- 歌詞のタイミング ----
-async function timeLyrics(file, lines, duration) {
-  try {
-    setStatus('歌詞のタイミングを調べています（初回は約80MBの読み込みがあります）');
-    const off = new OfflineAudioContext(1, 1, 16000); // 16kHzに変換して読む（音声認識の入力形式）
-    const buf = await off.decodeAudioData(await file.arrayBuffer());
-    const audio = new Float32Array(buf.length);
-    for (let ch = 0; ch < buf.numberOfChannels; ch++) {
-      const d = buf.getChannelData(ch);
-      for (let i = 0; i < d.length; i++) audio[i] += d[i] / buf.numberOfChannels;
-    }
-    const { pipeline } = await import(TF);
-    const asr = await pipeline('automatic-speech-recognition', ASR_MODEL, {
-      dtype: 'q8', device: 'wasm',
-      progress_callback: (p) => { if (p.status === 'progress' && p.total) setProgress(p.loaded / p.total); },
-    });
-    setStatus('歌詞のタイミングを調べています（歌声を聞き取り中）');
-    setProgress(null);
-    const out = await asr(audio, { language: 'japanese', task: 'transcribe', chunk_length_s: 30, stride_length_s: 5, return_timestamps: 'word' });
-    await asr.dispose?.();
-    const segs = (out.chunks ?? []).map((ch) => ({ start: ch.timestamp[0], end: ch.timestamp[1] ?? ch.timestamp[0] + 2, text: ch.text }));
-    console.log('asr', segs);
-    return { timed: alignLyrics(lines, segs, duration), ok: true };
-  } catch (e) {
-    console.error(e);
-    return { timed: alignLyrics(lines, [], duration), ok: false };
-  }
-}
-
-// ---- 切り抜き＋合成＋録画 ----
-function drawLyric(c, text, w, h) {
-  let size = Math.round(Math.min(w, h) * 0.065);
-  c.font = `bold ${size}px ${FONT}`;
-  const tw = c.measureText(text).width, maxW = w * 0.9;
-  if (tw > maxW) { size = Math.floor((size * maxW) / tw); c.font = `bold ${size}px ${FONT}`; }
-  c.textAlign = 'center';
-  c.shadowColor = 'rgba(0,0,0,.85)'; c.shadowBlur = size * 0.35;
-  c.fillStyle = '#fff';
-  c.fillText(text, w / 2, h > w ? h * 0.74 : h * 0.9); // 縦はSNSの操作ボタンに隠れない高さ
-  c.shadowBlur = 0;
-}
-
-async function render(video, actx, timed, debug) {
-  setStatus('切り抜きの準備をしています');
-  const { FilesetResolver, ImageSegmenter } = await import(`${MP}/vision_bundle.mjs`);
-  const fileset = await FilesetResolver.forVisionTasks(`${MP}/wasm`);
-  const make = (delegate) => ImageSegmenter.createFromOptions(fileset, {
-    baseOptions: { modelAssetPath: SEG_MODEL, delegate },
-    runningMode: 'VIDEO', outputCategoryMask: false, outputConfidenceMasks: true,
-  });
-  // 版7はCPUで1コマ約170ms（iPhone）＝5コマ/秒しか処理できずカクついた。GPUを使い、使えない端末だけCPUに戻す
-  let delegate = 'GPU', seg;
-  try { seg = await make('GPU'); } catch (e) { console.error(e); delegate = 'CPU'; seg = await make('CPU'); }
-  const vw = video.videoWidth, vh = video.videoHeight, k = SEG_SIZE / Math.max(vw, vh);
-  const sw = Math.round(vw * k), sh = Math.round(vh * k);
-  const segCv = Object.assign(document.createElement('canvas'), { width: sw, height: sh });
-  const segCtx = segCv.getContext('2d', { willReadFrequently: true });
-  const maskCv = Object.assign(document.createElement('canvas'), { width: sw, height: sh });
-  const maskCtx = maskCv.getContext('2d');
-  const img = maskCtx.createImageData(sw, sh); // RGBは0のまま＝真っ黒。透明度だけ毎コマ書き換える
-
-  const dest = actx.createMediaStreamDestination();
-  actx.createMediaElementSource(video).connect(dest); // スピーカーには出さない（処理中は無音）
-  const outs = OUTPUTS.map((o, i) => {
-    const cv = i === 0 ? $('preview') : document.createElement('canvas');
-    Object.assign(cv, { width: o.w, height: o.h });
-    const bg = Object.assign(document.createElement('canvas'), { width: o.w, height: o.h });
-    drawBg(bg.getContext('2d'), o.w, o.h);
-    const stream = new MediaStream([...cv.captureStream(30).getVideoTracks(), ...dest.stream.getAudioTracks()]);
-    const rec = new MediaRecorder(stream, { mimeType: MIME, videoBitsPerSecond: 8_000_000 });
-    const chunks = [];
-    rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
-    const done = new Promise((r) => (rec.onstop = () => r(new Blob(chunks, { type: rec.mimeType || MIME }))));
-    return { ...o, cv, c: cv.getContext('2d'), bg, rec, done };
-  });
-  $('preview').hidden = false;
-
-  let ts = 0;
-  const C = 16, gw = Math.ceil(sw / C), gh = Math.ceil(sh / C); // 人物の「近く」を16px単位のマスで持つ
-  const near = new Uint8Array(gw * gh), hit = new Uint8Array(gw * gh);
-  const luma = new Uint8Array(sw * sh);
-  const on = new Uint8Array(sw * sh), seen = new Uint8Array(sw * sh), queue = new Int32Array(sw * sh);
-  const keep = new Uint8Array(sw * sh), last = new Uint8Array(sw * sh), m = new Float32Array(sw * sh);
-  let emaP = -1, emaB = -1;
-  const stats = { frames: 0, ms: 0, flicker: 0 }, samples = [];
-  let nextSample = 0;
-  const frame = (now) => {
-    if (video.ended) return;
-    const t0 = performance.now();
-    segCtx.drawImage(video, 0, 0, sw, sh);
-    const px = segCtx.getImageData(0, 0, sw, sh).data;
-    const r = seg.segmentForVideo(segCv, (ts = Math.max(ts + 1, now)));
-    const bgConf = r.confidenceMasks[0].getAsFloat32Array(); // 0番＝背景らしさ。人物らしさ＝1−背景
-    for (let i = 0; i < m.length; i++) m[i] = 1 - bgConf[i];
-    // 逆光かどうか: 人物部分と背景部分の明るさの差で判定
-    let ps = 0, pn = 0, bs = 0, bn = 0;
-    hit.fill(0);
-    for (let i = 0; i < m.length; i++) {
-      const l = (luma[i] = (px[i * 4] * 77 + px[i * 4 + 1] * 150 + px[i * 4 + 2] * 29) >> 8);
-      if (m[i] > 0.7) { ps += l; pn++; } else if (m[i] < 0.2) { bs += l; bn++; }
-      if (m[i] > 0.3) hit[((i / sw / C) | 0) * gw + (((i % sw) / C) | 0)] = 1;
-    }
-    const pAvg = ps / (pn || 1), bAvg = bs / (bn || 1);
-    // 1コマごとに判定すると切り替わってチラつくので、明るさは数秒分をならしてから判定する
-    if (pn) { emaP = emaP < 0 ? pAvg : emaP * 0.95 + pAvg * 0.05; emaB = emaB < 0 ? bAvg : emaB * 0.95 + bAvg * 0.05; }
-    // 逆光＝人物がほぼ真っ黒。白い壁の前で人物が少し暗いだけ（照明あり）の動画は逆光扱いしない
-    const backlit = emaP >= 0 && emaP < 60 && emaB - emaP > 60;
-    const dark = (emaP + emaB) / 2;
-    // 人物のマスを上下左右1マス広げた範囲＝「人物の近く」（離れた暗い家具や窓枠は拾わない）
-    for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) {
-      let v = 0;
-      for (let dy = -1; dy <= 1 && !v; dy++) for (let dx = -1; dx <= 1; dx++) {
-        const yy = y + dy, xx = x + dx;
-        if (yy >= 0 && yy < gh && xx >= 0 && xx < gw && hit[yy * gw + xx]) { v = 1; break; }
-      }
-      near[y * gw + x] = v;
-    }
-    // 半透明は作らない（モヤの原因）。AIが人と判断した所＋逆光なら「人物の近くの暗い画素」を黒にし、内側の穴も埋める
-    // チラつき対策: 自信がはっきりしている所だけ切り替え、迷っている所(0.35〜0.65)は前のコマのままにする
-    for (let i = 0; i < m.length; i++) {
-      const isNear = near[((i / sw / C) | 0) * gw + (((i % sw) / C) | 0)];
-      const v = m[i] > 0.65 ? 1 : m[i] < 0.35 ? 0 : keep[i];
-      keep[i] = v;
-      on[i] = v || (backlit && isNear && luma[i] < dark) ? 1 : 0;
-    }
-    r.close();
-    fillHoles(on, sw, sh, seen, queue);
-    const a = img.data;
-    let changed = 0;
-    for (let i = 0; i < on.length; i++) {
-      if (on[i] !== last[i]) changed++;
-      last[i] = on[i];
-      a[i * 4 + 3] = on[i] * 255;
-    }
-    const flicker = (changed / on.length) * 100; // 前のコマから入れ替わった画素の割合(%)
-    stats.flicker += flicker;
-    maskCtx.putImageData(img, 0, 0);
-    const t = video.currentTime;
-    const line = timed.find((l) => t >= l.start && t < l.end);
-    for (const o of outs) {
-      const s = o.h / vh, dw = vw * s; // 人物は高さを合わせて中央に置く（背景は全面）
-      o.c.drawImage(o.bg, 0, 0);
-      o.c.drawImage(maskCv, (o.w - dw) / 2, 0, dw, o.h);
-      if (line) drawLyric(o.c, line.text, o.w, o.h);
-    }
-    const ms = performance.now() - t0;
-    stats.frames++; stats.ms += ms;
-    if (debug && t >= nextSample && t < TL_MAX) {
-      samples.push({ t, src: snap(segCv), out: snap(outs[0].cv), backlit, flicker });
-      nextSample = (Math.floor(t / STEP) + 1) * STEP;
-    }
-    setProgress(t / video.duration);
-    video.requestVideoFrameCallback(frame);
-  };
-
-  video.currentTime = 0;
-  await new Promise((r) => (video.onseeked = r));
-  setStatus('仕上げています（曲の長さぶん時間がかかります）');
-  for (const o of outs) o.rec.start(1000);
-  video.requestVideoFrameCallback(frame);
-  await video.play();
-  await new Promise((r) => (video.onended = r));
-  for (const o of outs) o.rec.stop();
-  seg.close();
-  const results = await Promise.all(outs.map(async (o) => ({ ...o, blob: await o.done })));
-  return { results, samples, info: { delegate, vw, vh, dur: video.duration, fps: stats.frames / video.duration, ms: stats.ms / (stats.frames || 1), flicker: stats.flicker / (stats.frames || 1) } };
-}
-
-// ---- 比較画像（不具合を伝える用）: 0.1秒ごとのコマを、時間を縦に並べたタイムライン ----
-const STEP = 0.1, TL_MAX = 30; // shortcut: 先頭30秒(300コマ・3枚)まで。長い区間を見たくなったら開始位置を選べるようにする
-const CW = 72, CH = 128; // 1コマの大きさ
-function snap(src) {
-  const cv = Object.assign(document.createElement('canvas'), { width: CW, height: CH });
-  const f = Math.min(CW / src.width, CH / src.height), w = src.width * f, h = src.height * f;
-  cv.getContext('2d').drawImage(src, (CW - w) / 2, (CH - h) / 2, w, h);
-  return cv;
-}
-// 1枚=10秒。列=1秒ぶん(上から0.0→0.9秒)、列の中は「左=元・右=完成」
-async function makeTimeline(frames, info) {
-  const G = 4, COL = CW * 2 + G + 10, ROW = CH + 14, TOP = 54, pages = [];
-  for (let p = 0; p * 100 < frames.length; p++) {
-    const part = frames.slice(p * 100, p * 100 + 100);
-    const cv = Object.assign(document.createElement('canvas'), { width: 10 * COL + 10, height: TOP + 10 * ROW });
-    const c = cv.getContext('2d');
-    c.fillStyle = '#222'; c.fillRect(0, 0, cv.width, cv.height);
-    c.fillStyle = '#fff'; c.font = `15px ${FONT}`;
-    c.fillText(`${p + 1}枚目 時間は各列を上→下、列は左→右(1列=1秒)  各組 左=元 右=完成  処理${info.fps.toFixed(1)}コマ/秒 平均${info.ms.toFixed(0)}ms ちらつき平均${info.flicker.toFixed(2)}% 版${VERSION}`, 10, 20);
-    c.fillText(`元${info.vw}x${info.vh} ${info.dur.toFixed(1)}秒 計算:${info.delegate}  ${navigator.userAgent.slice(0, 100)}`, 10, 42);
-    part.forEach((f, i) => {
-      const x = 10 + Math.floor(i / 10) * COL, y = TOP + (i % 10) * ROW;
-      c.drawImage(f.src, x, y); c.drawImage(f.out, x + CW + G, y);
-      c.fillStyle = f.backlit ? '#ffcf6b' : '#fff'; c.font = `11px ${FONT}`; // 黄色=逆光と判定
-      c.fillText(`${f.t.toFixed(1)}s ち${f.flicker.toFixed(1)}%`, x, y + CH + 11);
-    });
-    pages.push(await new Promise((r) => cv.toBlob(r, 'image/jpeg', 0.85)));
-  }
-  return pages;
-}
-
-function offer({ label, name, blob, blobs = [blob] }) {
-  // 保存のたびに名前が重ならないよう、版と日時（秒まで）を入れる 例: hikaku_v8_20261130-191205_1.jpeg
+// ---- 受け取った完成動画を保存・共有 ----
+function offer({ label, name, blob }) {
+  // 保存のたびに名前が重ならないよう、版と日時（秒まで）を入れる 例: tate_v9_20261130-191205.mp4
   const d = new Date(), p2 = (n) => String(n).padStart(2, '0');
   const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
-  const files = blobs.map((b, i) => new File([b], `${name}_v${VERSION}_${stamp}${blobs.length > 1 ? `_${i + 1}` : ''}.${b.type.split('/')[1].split(';')[0]}`, { type: b.type }));
-  const size = blobs.reduce((s, b) => s + b.size, 0);
-  const btn = Object.assign(document.createElement('button'), { textContent: `${label} を保存・共有（${(size / 1e6).toFixed(1)}MB${files.length > 1 ? `・${files.length}枚` : ''}）` });
+  const files = [new File([blob], `${name}_v${VERSION}_${stamp}.mp4`, { type: 'video/mp4' })];
+  const btn = Object.assign(document.createElement('button'), { textContent: `${label} を保存・共有（${(blob.size / 1e6).toFixed(1)}MB）` });
   btn.onclick = async () => {
     if (navigator.canShare?.({ files })) {
       try { await navigator.share({ files }); } catch { /* 共有画面を閉じただけ */ }
@@ -310,50 +101,119 @@ function offer({ label, name, blob, blobs = [blob] }) {
   $('out').append(btn);
 }
 
-$('video').addEventListener('change', () => { $('go').disabled = !$('video').files[0]; });
+// ---- クラウドとのやりとり（functions/api/[[path]].js）----
+const PASS_KEY = 'zeni.pass', JOB_KEY = 'zeni.job';
+$('pass').value = localStorage.getItem(PASS_KEY) ?? '';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-$('go').addEventListener('click', async () => {
-  const file = $('video').files[0];
-  const lines = $('lyrics').value.split('\n').map((s) => s.trim()).filter(Boolean);
-  $('go').disabled = true;
-  $('out').replaceChildren();
-  // iOSはタップした瞬間にしか「音付き再生」「画面消灯の防止」を許可しないので、ここで先に済ませる
-  const actx = new AudioContext();
-  actx.resume();
-  const video = Object.assign(document.createElement('video'), { playsInline: true, src: URL.createObjectURL(file) });
-  video.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none';
-  document.body.append(video);
-  video.play().then(() => video.pause(), () => {});
-  const wake = navigator.wakeLock?.request('screen').catch(() => null);
+async function api(path, body) {
+  const r = await fetch(`/api/jobs${path}`, {
+    method: body === undefined ? 'GET' : 'POST', cache: 'no-store',
+    headers: { Authorization: `Bearer ${$('pass').value.trim()}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const res = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(res.error ?? `サーバーが ${r.status} を返しました`), { status: r.status });
+  return res;
+}
 
-  try {
-    setStatus('位置情報を確認しています');
-    const hadLoc = await hasLocation(file);
-    if (!video.duration) await new Promise((r, j) => { video.onloadedmetadata = r; video.onerror = () => j(new Error('この動画は読み込めませんでした')); });
+// shortcut: 1回のPUTで送る（途中で切れたら最初から）。電波の悪い所で失敗が続くなら R2 のマルチパートで続きから送る
+function upload(url, blob, label) {
+  return new Promise((ok, ng) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', url);
+    xhr.upload.onprogress = (e) => {
+      setStatus(`${label}を送っています ${Math.round((e.loaded / blob.size) * 100)}%（送り終わるまで画面を開いたままにしてください）`);
+      setProgress(e.loaded / blob.size);
+    };
+    xhr.onload = () => (xhr.status < 300 ? ok() : ng(new Error(`${label}を送れませんでした（${xhr.status}）`)));
+    xhr.onerror = xhr.ontimeout = () => ng(new Error(`通信が切れて${label}を送れませんでした。電波の良い所でもう一度お試しください`));
+    xhr.send(blob);
+  });
+}
 
-    let timed = [], lyricOk = true;
-    if (lines.length) ({ timed, ok: lyricOk } = await timeLyrics(file, lines, video.duration));
-
-    const debug = $('debug').checked;
-    const { results, samples, info } = await render(video, actx, timed, debug);
-    for (const r of results) {
-      if (await hasLocation(r.blob)) throw new Error('完成動画に位置情報が残っていたため、書き出しを取り消しました');
+const STAGES = { lyrics: '歌詞のタイミングを合わせています', video: 'シルエットに仕上げています', done: '仕上げの確認をしています' };
+async function watch(id) {
+  for (;;) {
+    let s;
+    try { s = await api(`/${id}`); } catch (e) {
+      if (e.status) throw e;
+      setStatus('通信を待っています（電波が戻れば続きを確認します）'); // 画面を消した間などに届かなかっただけ
+      await sleep(5000);
+      continue;
     }
-    results.forEach(offer);
-    if (debug) offer({ label: '比較画像（開発者に送る用・元の動画が写っています）', name: 'hikaku', blobs: await makeTimeline(samples, info) });
-    const notes = ['できました。下のボタンから写真に保存、または各SNSに共有できます。'];
-    if (hadLoc) notes.push('元の動画には位置情報が入っていましたが、完成動画には入っていません。');
-    if (!lyricOk) notes.push('歌詞の自動合わせに失敗したため、歌詞は均等な間隔で表示しています。');
-    if (!MIME.includes('mp4')) notes.push('この端末ではMP4で書き出せなかったため、SNSによっては投稿できない場合があります。');
-    setStatus(notes.join('\n'), !lyricOk || !MIME.includes('mp4'));
-  } catch (e) {
+    if (s.state === 'done') return s;
+    if (s.state === 'error') throw new Error(s.error);
+    if (s.state === 'waiting_upload') throw new Error('動画が届いていませんでした。もう一度「仕上げる」を押してください');
+    const stage = s.state === 'queued' ? '順番待ちです（久しぶりのときは準備に数分かかります）' : STAGES[s.stage] ?? '処理しています';
+    setStatus(`${stage}${s.progress != null ? ` ${Math.round(s.progress * 100)}%` : ''}\n数分〜十数分かかります。画面を閉じても、あとでこのページを開けば続きから受け取れます。`);
+    setProgress(s.progress ?? null);
+    await sleep(5000);
+  }
+}
+
+async function receive(id) {
+  const s = await watch(id);
+  setStatus('完成動画を受け取っています');
+  setProgress(null);
+  const results = [];
+  for (const o of OUTPUTS) {
+    const r = await fetch(s.outputs[o.name]);
+    if (!r.ok) throw new Error(`完成動画を受け取れませんでした（${r.status}）`);
+    const blob = await r.blob();
+    if (await hasLocation(blob)) throw new Error('完成動画に位置情報が残っていたため、受け取りを取り消しました');
+    results.push({ ...o, blob });
+  }
+  localStorage.removeItem(JOB_KEY);
+  results.forEach(offer);
+}
+
+async function busy(fn) {
+  $('go').disabled = true;
+  const wake = navigator.wakeLock?.request('screen').catch(() => null);
+  try { await fn(); } catch (e) {
     console.error(e);
+    // 合言葉の誤り・通信切れ以外（失敗・消えた・位置情報で取り消し）は、次に開いたとき追い直さない
+    if (e.status !== 401 && !(e instanceof TypeError)) localStorage.removeItem(JOB_KEY);
     setStatus(`止まりました: ${e.message}`, true);
   } finally {
     setProgress(null);
-    $('go').disabled = false;
-    video.remove();
-    actx.close();
+    $('go').disabled = !$('video').files[0];
     (await wake)?.release();
   }
+}
+
+$('video').addEventListener('change', () => { $('go').disabled = !$('video').files[0]; });
+$('pass').addEventListener('change', () => localStorage.setItem(PASS_KEY, $('pass').value.trim()));
+
+$('go').addEventListener('click', () => busy(async () => {
+  const file = $('video').files[0];
+  const lines = $('lyrics').value.split('\n').map((s) => s.trim()).filter(Boolean);
+  const choice = document.querySelector('input[name=bg]:checked').value;
+  const bgFile = choice === 'photo' ? $('bgfile').files[0] : null;
+  if (!$('pass').value.trim()) throw new Error('合言葉を入れてください');
+  if (choice === 'photo' && !bgFile) throw new Error('背景の写真を選んでください');
+  $('out').replaceChildren();
+
+  setStatus('位置情報を確認しています');
+  const hadLoc = await hasLocation(file);
+  const job = await api('', {});
+  localStorage.setItem(JOB_KEY, job.job_id);
+  await upload(job.upload.video, file, '動画');
+  if (bgFile) await upload(job.upload.bg, bgFile, '背景の写真');
+  setProgress(null);
+  setStatus('処理を頼んでいます');
+  await api(`/${job.job_id}/run`, { background: bgFile ? { image: true } : { preset: choice }, lyrics: lines });
+  await receive(job.job_id);
+  const notes = ['できました。下のボタンから写真に保存、または各SNSに共有できます。', '送った動画と完成動画は、クラウドから3日以内に自動で消えます。'];
+  if (hadLoc) notes.push('元の動画には位置情報が入っていましたが、完成動画には入っていません。');
+  setStatus(notes.join('\n'));
+}));
+
+// 前回の処理が途中なら（画面を閉じた・電話が来た等）、続きを受け取る
+const pending = localStorage.getItem(JOB_KEY);
+if (pending) busy(async () => {
+  setStatus('前回の処理の続きを確認しています');
+  await receive(pending);
+  setStatus('前回の分ができました。下のボタンから保存・共有できます。');
 });
