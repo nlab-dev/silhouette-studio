@@ -15,3 +15,14 @@ iPhoneのSafariで開き、歌の動画を1本入れると、
 ## 動かす
 - 手元: `python -m http.server 8765` → http://localhost:8765
 - iPhoneで使うには HTTPS の公開先が必要（GitHub Pages / Cloudflare Pages など。静的ファイルを置くだけ）。
+
+## モデル比較（パソコン用の検証道具）
+同じ動画で複数の切り抜きモデルを並べ、0.1秒ごとのタイムライン画像を `debug/out/` に書き出す。
+`debug/` と `tools/.venv/`・`tools/models/` は公開しない（.gitignore）。
+
+```
+py -3.12 -m venv tools/.venv
+tools/.venv/Scripts/python -m pip install mediapipe opencv-python onnxruntime
+# tools/models/ に置くもの: selfie.tflite / selfie_multiclass.tflite（MediaPipe公式）、rvm_mobilenetv3_fp32.onnx（RobustVideoMatting v1.0.0 リリース）
+tools/.venv/Scripts/python tools/compare.py debug/動画.mp4 --start 0 --dur 10
+```

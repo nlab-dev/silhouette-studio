@@ -2,3 +2,5 @@
 node_modules/
 _test/
 debug/
+tools/.venv/
+tools/models/
