@@ -1,4 +1,5 @@
 import { alignLyrics } from './align.js';
+import { fillHoles } from './mask.js';
 
 const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3';
 const TF = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.min.js';
@@ -132,7 +133,7 @@ function drawLyric(c, text, w, h) {
   c.shadowBlur = 0;
 }
 
-async function render(video, actx, timed) {
+async function render(video, actx, timed, debug) {
   setStatus('切り抜きの準備をしています');
   const { FilesetResolver, ImageSegmenter } = await import(`${MP}/vision_bundle.mjs`);
   const seg = await ImageSegmenter.createFromOptions(await FilesetResolver.forVisionTasks(`${MP}/wasm`), {
@@ -167,8 +168,12 @@ async function render(video, actx, timed) {
   const C = 16, gw = Math.ceil(sw / C), gh = Math.ceil(sh / C); // 人物の「近く」を16px単位のマスで持つ
   const near = new Uint8Array(gw * gh), hit = new Uint8Array(gw * gh);
   const luma = new Uint8Array(sw * sh);
+  const on = new Uint8Array(sw * sh), seen = new Uint8Array(sw * sh), queue = new Int32Array(sw * sh);
+  const stats = { frames: 0, ms: 0 }, samples = [];
+  let nextSample = video.duration / SAMPLES / 2;
   const frame = (now) => {
     if (video.ended) return;
+    const t0 = performance.now();
     segCtx.drawImage(video, 0, 0, sw, sh);
     const px = segCtx.getImageData(0, 0, sw, sh).data;
     const r = seg.segmentForVideo(segCv, (ts = Math.max(ts + 1, now)));
@@ -193,14 +198,15 @@ async function render(video, actx, timed) {
       }
       near[y * gw + x] = v;
     }
-    // 半透明は作らない（モヤの原因）。逆光なら「人物の近くの暗い画素」をそのまま輪郭に使う
-    const a = img.data;
+    // 半透明は作らない（モヤの原因）。AIが人と判断した所＋逆光なら「人物の近くの暗い画素」を黒にし、内側の穴も埋める
     for (let i = 0; i < m.length; i++) {
       const isNear = near[((i / sw / C) | 0) * gw + (((i % sw) / C) | 0)];
-      const on = backlit ? isNear && luma[i] < dark : m[i] > 0.5;
-      a[i * 4 + 3] = on ? 255 : 0;
+      on[i] = m[i] > 0.5 || (backlit && isNear && luma[i] < dark) ? 1 : 0;
     }
     r.close();
+    fillHoles(on, sw, sh, seen, queue);
+    const a = img.data;
+    for (let i = 0; i < on.length; i++) a[i * 4 + 3] = on[i] * 255;
     maskCtx.putImageData(img, 0, 0);
     const t = video.currentTime;
     const line = timed.find((l) => t >= l.start && t < l.end);
@@ -209,6 +215,12 @@ async function render(video, actx, timed) {
       o.c.drawImage(o.bg, 0, 0);
       o.c.drawImage(maskCv, (o.w - dw) / 2, 0, dw, o.h);
       if (line) drawLyric(o.c, line.text, o.w, o.h);
+    }
+    const ms = performance.now() - t0;
+    stats.frames++; stats.ms += ms;
+    if (debug && t >= nextSample) {
+      samples.push({ t, src: snap(segCv), out: snap(outs[0].cv), backlit, pAvg, bAvg, ms });
+      nextSample += video.duration / SAMPLES;
     }
     setProgress(t / video.duration);
     video.requestVideoFrameCallback(frame);
@@ -223,11 +235,40 @@ async function render(video, actx, timed) {
   await new Promise((r) => (video.onended = r));
   for (const o of outs) o.rec.stop();
   seg.close();
-  return Promise.all(outs.map(async (o) => ({ ...o, blob: await o.done })));
+  const results = await Promise.all(outs.map(async (o) => ({ ...o, blob: await o.done })));
+  return { results, samples, info: { vw, vh, dur: video.duration, fps: stats.frames / video.duration, ms: stats.ms / (stats.frames || 1) } };
+}
+
+// ---- 比較画像（不具合を伝える用）----
+const SAMPLES = 8;
+function snap(src) {
+  const cv = Object.assign(document.createElement('canvas'), { width: 180, height: Math.round((180 * src.height) / src.width) });
+  cv.getContext('2d').drawImage(src, 0, 0, cv.width, cv.height);
+  return cv;
+}
+async function makeSheet(samples, info) {
+  const BW = 180, BH = 320, G = 10, LH = 36, TOP = 64, PER = 4;
+  const rows = Math.ceil(samples.length / PER);
+  const cv = Object.assign(document.createElement('canvas'), { width: PER * (BW * 2 + G * 2) + G, height: TOP + rows * (BH + LH + G) });
+  const c = cv.getContext('2d');
+  c.fillStyle = '#222'; c.fillRect(0, 0, cv.width, cv.height);
+  c.fillStyle = '#fff'; c.font = `16px ${FONT}`;
+  c.fillText(`各組 左=元の動画 右=完成  元${info.vw}x${info.vh} ${info.dur.toFixed(1)}秒  処理${info.fps.toFixed(1)}コマ/秒 平均${info.ms.toFixed(0)}ms`, G, 24);
+  c.fillText(navigator.userAgent.slice(0, 150), G, 48);
+  samples.forEach((s, i) => {
+    const x = G + (i % PER) * (BW * 2 + G * 2), y = TOP + Math.floor(i / PER) * (BH + LH + G);
+    for (const [k, img] of [[0, s.src], [1, s.out]]) {
+      const f = Math.min(BW / img.width, BH / img.height), w = img.width * f, h = img.height * f;
+      c.drawImage(img, x + k * (BW + G / 2) + (BW - w) / 2, y + (BH - h) / 2, w, h);
+    }
+    c.fillStyle = '#fff'; c.font = `13px ${FONT}`;
+    c.fillText(`${s.t.toFixed(1)}秒 逆光:${s.backlit ? 'はい' : 'いいえ'} 明るさ 人${s.pAvg | 0}/背景${s.bAvg | 0} ${s.ms | 0}ms`, x, y + BH + 22);
+  });
+  return new Promise((r) => cv.toBlob(r, 'image/jpeg', 0.85));
 }
 
 function offer({ label, name, blob }) {
-  const ext = blob.type.includes('mp4') ? 'mp4' : 'webm';
+  const ext = blob.type.split('/')[1].split(';')[0];
   const file = new File([blob], `${name}_${new Date().toISOString().slice(0, 10)}.${ext}`, { type: blob.type });
   const btn = Object.assign(document.createElement('button'), { textContent: `${label} を保存・共有（${(blob.size / 1e6).toFixed(0)}MB）` });
   btn.onclick = async () => {
@@ -265,11 +306,13 @@ $('go').addEventListener('click', async () => {
     let timed = [], lyricOk = true;
     if (lines.length) ({ timed, ok: lyricOk } = await timeLyrics(file, lines, video.duration));
 
-    const results = await render(video, actx, timed);
+    const debug = $('debug').checked;
+    const { results, samples, info } = await render(video, actx, timed, debug);
     for (const r of results) {
       if (await hasLocation(r.blob)) throw new Error('完成動画に位置情報が残っていたため、書き出しを取り消しました');
     }
     results.forEach(offer);
+    if (debug) offer({ label: '比較画像（開発者に送る用・元の動画が写っています）', name: 'hikaku', blob: await makeSheet(samples, info) });
     const notes = ['できました。下のボタンから写真に保存、または各SNSに共有できます。'];
     if (hadLoc) notes.push('元の動画には位置情報が入っていましたが、完成動画には入っていません。');
     if (!lyricOk) notes.push('歌詞の自動合わせに失敗したため、歌詞は均等な間隔で表示しています。');

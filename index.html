@@ -28,6 +28,8 @@
   progress { width: 100%; }
   #preview { display: block; width: 50%; margin: 12px auto; border-radius: 8px; }
   .warn { color: #ffcf6b; }
+  .check { display: flex; gap: 8px; align-items: center; margin-top: 20px; font-size: .9rem; }
+  .check input { width: 22px; height: 22px; }
 </style>
 </head>
 <body>
@@ -46,6 +48,7 @@
   <h2>3. 歌詞を貼り付ける</h2>
   <textarea id="lyrics" placeholder="1行ずつ改行して貼り付け（空でもOK）" aria-label="歌詞"></textarea>
 
+  <label class="check"><input type="checkbox" id="debug"> 比較画像も作る（うまくいかない時に開発者へ送る用）</label>
   <button id="go" disabled>仕上げる</button>
   <p class="note">終わるまで画面を開いたままにしてください（曲の長さ＋数分かかります）。</p>
 
