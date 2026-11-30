@@ -12,11 +12,13 @@
 """
 import argparse
 import json
+import logging
 import os
 import pathlib
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 
 import cv2
@@ -48,6 +50,21 @@ def ffmpeg_exe():
 
 
 FFMPEG = ffmpeg_exe()
+log = logging.getLogger('silhouette')
+
+
+def ff(args, **kw):
+    """ffmpeg を1回動かす。入力の窓口(stdin)は使わない。
+    画面版（pythonw）には入力の窓口が無く、ffmpeg がそれを読もうとして失敗することがあるため"""
+    return subprocess.run([FFMPEG, '-nostdin', '-hide_banner', *args], stdin=subprocess.DEVNULL, capture_output=True, **kw)
+
+
+def tail(text, n=8):
+    """ffmpeg などのエラー出力の最後の数行（原因はたいてい最後に出る）"""
+    if isinstance(text, bytes):
+        text = text.decode('utf-8', 'replace')
+    return '\n'.join((text or '').strip().splitlines()[-n:])
+
 
 # ---------- モデル（import 時ではなく最初の呼び出しで読む。ハンドラは起動時に load() を呼ぶ） ----------
 _M = {}
@@ -67,23 +84,31 @@ def load():
         BIREFNET_REPO, revision=BIREFNET_REV, trust_remote_code=True).to(DEV).eval().half()
     _M['sam2'] = build_sam2_video_predictor(SAM2_CFG, str(MODEL_DIR / SAM2_CKPT), device=DEV)
     _M['asr'] = hf_pipeline('automatic-speech-recognition', model=WHISPER_REPO, torch_dtype=torch.float16, device=DEV)
+    ver = ff(['-version'], text=True, encoding='utf-8', errors='replace').stdout.splitlines()[:1]
+    log.info('準備完了: torch %s / GPU %s / ffmpeg %s (%s)', torch.__version__,
+             torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'なし', ver[0] if ver else '?', FFMPEG)
     return _M
 
 
 # ---------- 動画の情報と読み書き ----------
 def probe(path):
     """回転を反映した縦横・fps・長さ。ffprobe が無い環境(imageio-ffmpeg)でも動くよう ffmpeg の出力を読む"""
-    err = subprocess.run([FFMPEG, '-hide_banner', '-i', path], capture_output=True, text=True, encoding='utf-8', errors='replace').stderr
+    err = ff(['-i', path], text=True, encoding='utf-8', errors='replace').stderr
+    for line in err.splitlines():
+        if 'Duration:' in line or 'Stream #' in line or 'rotate' in line or 'displaymatrix' in line.lower():
+            log.info('動画の情報: %s', line.strip())
     m = re.search(r'Duration: (\d+):(\d+):([\d.]+)', err)
     if not m:
-        raise ValueError('動画として読めませんでした')
+        raise ValueError(f'動画として読めませんでした。ffmpeg の出力:\n{tail(err)}')
     duration = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
     f = re.search(r'Video:.*?([\d.]+) fps', err)
     fps = float(f[1]) if f else 30.0
-    png = subprocess.run([FFMPEG, '-v', 'error', '-i', path, '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'png', '-'], capture_output=True).stdout
-    first = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)
+    r = ff(['-v', 'error', '-i', path, '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'png', '-'])
+    if not r.stdout:  # 空のまま画像として読むと OpenCV の分かりにくいエラーになるので、ここで理由を出す
+        raise RuntimeError(f'動画の最初のコマを取り出せませんでした（ffmpeg 終了コード {r.returncode}）。ffmpeg の出力:\n{tail(r.stderr)}')
+    first = cv2.imdecode(np.frombuffer(r.stdout, np.uint8), cv2.IMREAD_COLOR)
     if first is None:
-        raise ValueError('映像を読めませんでした')
+        raise ValueError('映像を読めませんでした（最初のコマが画像として壊れています）')
     h, w = first.shape[:2]
     has_audio = 'Audio:' in err
     return {'w': w, 'h': h, 'fps': min(fps, 60.0), 'duration': duration, 'audio': has_audio}
@@ -91,18 +116,27 @@ def probe(path):
 
 def read_frames(path, fps, w, h):
     """一定 fps に直した RGB のコマを順に返す（可変フレームレートの iPhone 動画でも音とずれないように）"""
-    p = subprocess.Popen([FFMPEG, '-v', 'error', '-i', path, '-vf', f'fps={fps},scale={w}:{h}', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'],
-                         stdout=subprocess.PIPE)
-    size = w * h * 3
+    errf = tempfile.TemporaryFile()  # エラー出力はファイルへ（パイプだと溜まって止まることがある）
+    p = subprocess.Popen([FFMPEG, '-nostdin', '-v', 'error', '-i', path, '-vf', f'fps={fps},scale={w}:{h}', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errf)
+    size, n = w * h * 3, 0
     try:
         while True:
             buf = p.stdout.read(size)
             if len(buf) < size:
                 break
+            n += 1
             yield np.frombuffer(buf, np.uint8).reshape(h, w, 3)
     finally:
         p.stdout.close()
         p.wait()
+        errf.seek(0)
+        msg = tail(errf.read())
+        errf.close()
+        if msg:
+            log.warning('映像の読み込みで ffmpeg が報告: %s', msg)
+    if n == 0:
+        raise RuntimeError(f'映像のコマを1枚も読めませんでした（ffmpeg 終了コード {p.returncode}）。\n{msg}')
 
 
 def encoder(src, out, w, h, fps, audio):
@@ -111,7 +145,23 @@ def encoder(src, out, w, h, fps, audio):
         cmd += ['-i', src, '-map', '0:v', '-map', '1:a:0', '-c:a', 'aac', '-b:a', '192k', '-shortest']
     cmd += ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
             '-map_metadata', '-1', str(out)]  # -map_metadata -1: 位置情報などの撮影情報を一切持ち込まない
-    return subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    errf = tempfile.TemporaryFile()
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=errf)
+    p.errf = errf  # ファイルを渡すと p.stderr は None になるので、自分で持っておく
+    log.info('書き出し開始: %s (%dx%d, %.2ffps, 音=%s)', pathlib.Path(out).name, w, h, fps, audio)
+    return p
+
+
+def finish(enc, name):
+    """書き出しを閉じて、失敗していたら ffmpeg の理由つきで止める"""
+    enc.stdin.close()
+    enc.wait()
+    enc.errf.seek(0)
+    msg = tail(enc.errf.read())
+    enc.errf.close()
+    if enc.returncode != 0:
+        raise RuntimeError(f'{name} の書き出しに失敗しました（ffmpeg 終了コード {enc.returncode}）。\n{msg}')
+    log.info('書き出し完了: %s', name)
 
 
 # ---------- 背景（アプリの PRESETS と同じ色） ----------
@@ -165,7 +215,10 @@ def background(w, h, preset='夕焼け', image=None):
 # ---------- 歌詞 ----------
 def transcribe(src, duration):
     """音声認識 → 単語ごとの [{start, end, text}]"""
-    pcm = subprocess.run([FFMPEG, '-v', 'error', '-i', src, '-ac', '1', '-ar', '16000', '-f', 'f32le', '-'], capture_output=True).stdout
+    r = ff(['-v', 'error', '-i', src, '-ac', '1', '-ar', '16000', '-f', 'f32le', '-'])
+    if r.returncode != 0:
+        log.warning('音声の取り出しで ffmpeg が報告: %s', tail(r.stderr))
+    pcm = r.stdout
     audio = np.frombuffer(pcm, np.float32)
     if audio.size == 0:
         return []
@@ -277,10 +330,17 @@ def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lam
     sw, sh = round(info['w'] * k / 2) * 2, round(info['h'] * k / 2) * 2
     total = max(1, int(dur * fps))
 
+    log.info('入力: %s (%dx%d, %.2ffps, %.1f秒, 音=%s) → 計算用 %dx%d / 背景=%s / 歌詞%d行',
+             pathlib.Path(src).name, info['w'], info['h'], fps, dur, info['audio'], sw, sh,
+             '画像' if bg_image is not None else preset, len(lyrics))
     progress('lyrics', 0)
     timed = []
     if lyrics:
-        timed = align_lyrics(list(lyrics), transcribe(src, dur), dur)
+        segs = transcribe(src, dur)
+        timed = align_lyrics(list(lyrics), segs, dur)
+        log.info('歌詞: 音声認識 %d区間 → %d行の時刻を決定', len(segs), len(timed))
+        for l in timed:
+            log.info('  %6.1f〜%6.1f秒 %s', l['start'], l['end'], l['text'])
     t_lyrics = time.time()
 
     bgs = {n: torch.from_numpy(background(w, h, preset, bg_image)).to(DEV).float() for n, (w, h) in OUTPUTS.items()}
@@ -308,7 +368,11 @@ def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lam
                 if line['text'] not in layers[n]:
                     layers[n][line['text']] = lyric_layer(line['text'], w, h)
                 overlay(frame, layers[n][line['text']])
-            encs[n].stdin.write(frame.tobytes())
+            try:
+                encs[n].stdin.write(frame.tobytes())
+            except OSError:  # 書き出し側の ffmpeg が先に落ちた: その理由を出して止める
+                finish(encs[n], f'{n}.mp4')
+                raise
 
     def process(chunk, overlap):
         nonlocal keep, done, prev_mask
@@ -340,9 +404,9 @@ def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lam
     if len(chunk) > (1 if prev_frame is not None else 0):
         process(chunk, prev_frame is not None)
 
-    for e in encs.values():
-        e.stdin.close()
-        e.wait()
+    for n, e in encs.items():
+        finish(e, f'{n}.mp4')
+    log.info('完了: %dコマ / %.1f秒（1コマ %.3f秒）', done, time.time() - t_start, (time.time() - t_lyrics) / max(1, done))
     progress('done', 1)
     return {'ok': True, 'duration': dur, 'fps': fps, 'frames': done, 'lyrics_lines': len(timed),
             'stats': {'lyrics_s': round(t_lyrics - t_start, 1), 'total_s': round(time.time() - t_start, 1),

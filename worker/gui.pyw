@@ -2,6 +2,8 @@
 起動: プロジェクト直下の「シルエット仕上げ_GUI.bat」をダブルクリック
 出力: D:\\ai_tools\\zeni\\output\\<動画名>_<日時>\\ に tate.mp4（縦）と yoko.mp4（横）
 """
+import faulthandler
+import logging
 import os
 import pathlib
 import queue
@@ -15,12 +17,48 @@ from tkinter import filedialog, messagebox, ttk
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 OUT_ROOT = HERE.parent / 'output'
+LOG_DIR = OUT_ROOT / 'logs'
 PRESETS = ['夕焼け', '夜空', '青空', 'くもり', '桜']
+log = logging.getLogger('silhouette')
+
+
+def setup_logging():
+    """起動ごとに output/logs/gui_<日時>.log を作り、処理の経過・警告・エラーをすべて残す。
+    黒い窓のない起動（pythonw）では print や警告の行き先が無いので、それもログファイルへ回す"""
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    path = LOG_DIR / f'gui_{time.strftime("%Y%m%d-%H%M%S")}.log'
+    fmt = logging.Formatter('%(asctime)s %(levelname)s %(message)s', '%H:%M:%S')
+    fh = logging.FileHandler(path, encoding='utf-8')
+    fh.setFormatter(fmt)
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    root.addHandler(fh)
+    if sys.stderr is None:  # pythonw: 黒い窓が無い
+        sys.stdout = sys.stderr = open(path, 'a', encoding='utf-8', buffering=1)
+    else:  # デバッグ用の起動（黒い窓あり）: 窓にも流す
+        sh = logging.StreamHandler(sys.stderr)
+        sh.setFormatter(fmt)
+        root.addHandler(sh)
+    faulthandler.enable(sys.stderr)  # 異常終了したときも、どこで止まったかを残す
+    log.info('起動: %s / Python %s / %s', sys.executable, sys.version.split()[0], HERE)
+    return path
+
+
+class UILogHandler(logging.Handler):
+    """処理の経過を画面のログ欄にも出す（別スレッドからでも安全に）"""
+    def __init__(self, app):
+        super().__init__(logging.INFO)
+        self.app = app
+        self.setFormatter(logging.Formatter('%(asctime)s %(message)s', '%H:%M:%S'))
+
+    def emit(self, record):
+        self.app.write_log(self.format(record))
 
 
 class App:
-    def __init__(self, root):
+    def __init__(self, root, log_path):
         self.root = root
+        self.log_path = log_path
         root.title('シルエット仕上げ（PC版）')
         root.geometry('640x720')
         f = ttk.Frame(root, padding=14)
@@ -63,9 +101,12 @@ class App:
                               ('横を再生', lambda: self.open('yoko'))]]
         for b in self.open_buttons:
             b.pack(side='left', padx=(0, 6))
+        ttk.Button(row, text='ログを開く', command=lambda: os.startfile(self.log_path)).pack(side='right')
         self.out_dir = None
         self.q = queue.Queue()
         self.pump()
+        logging.getLogger('silhouette').addHandler(UILogHandler(self))
+        self.write_log(f'ログ: {self.log_path}')
 
     def pick_video(self):
         p = filedialog.askopenfilename(title='歌の動画を選ぶ', filetypes=[('動画', '*.mp4 *.mov *.m4v *.MOV *.MP4'), ('すべて', '*.*')])
@@ -124,6 +165,8 @@ class App:
 
     def work(self, src, img_path, lines, preset):
         t0 = time.time()
+        log.info('開始: 動画=%s（%.1fMB） 背景=%s 歌詞=%d行 出力=%s', src, pathlib.Path(src).stat().st_size / 1e6,
+                 img_path or preset, len(lines), self.out_dir)
         try:
             self.say('AIを読み込んでいます…（初回のみ数十秒）', 0)
             import cv2
@@ -138,29 +181,32 @@ class App:
                 img = cv2.cvtColor(raw, cv2.COLOR_BGR2RGB)
             label = {'lyrics': '歌詞のタイミングを調べています', 'video': '人物を切り抜いて仕上げています', 'done': '書き出しています'}
 
+            last = {'stage': None}
+
             def progress(stage, p):
+                if stage != last['stage']:  # 段階が変わった時だけログに残す（%ごとには残さない）
+                    log.info('段階: %s（開始から%.0f秒）', label.get(stage, stage), time.time() - t0)
+                    last['stage'] = stage
                 left = ''
                 if stage == 'video' and p > 0.02:
                     el = time.time() - t0
                     left = f'（残り約{int(el / p * (1 - p) / 60) + 1}分）'
                 self.say(f'{label.get(stage, stage)}… {p:.0%}{left}', p)
 
-            res = pipeline.run(src, self.out_dir, preset, img, lines, progress)
-            for l in res['timed']:
-                self.write_log(f"{l['start']:6.1f}秒〜{l['end']:6.1f}秒  {l['text']}")
-            self.write_log(f"{res['frames']}コマ / {res['stats']['total_s']}秒（1コマ{res['stats']['sec_per_frame']}秒）")
+            pipeline.run(src, self.out_dir, preset, img, lines, progress)  # 歌詞の時刻・コマ数・時間は pipeline がログに出す
             self.say(f'できました。{self.out_dir}', 1)
             self.ui(lambda: [b.configure(state='normal') for b in self.open_buttons])
         except Exception as e:
             msg = str(e)
-            self.write_log(traceback.format_exc())
-            self.say(f'止まりました: {msg}', 0)
-            self.ui(lambda: messagebox.showerror('シルエット仕上げ', f'止まりました:\n{msg}'))
+            log.error('止まりました: %s\n%s', msg, traceback.format_exc())
+            self.say(f'止まりました: {msg.splitlines()[0] if msg else type(e).__name__}', 0)
+            self.ui(lambda: messagebox.showerror('シルエット仕上げ', f'止まりました:\n{msg}\n\n詳しい記録: {self.log_path}'))
         finally:
             self.ui(lambda: self.go.configure(state='normal'))
 
 
 if __name__ == '__main__':
+    log_path = setup_logging()
     root = tk.Tk()
-    App(root)
+    App(root, log_path)
     root.mainloop()
