@@ -4,3 +4,4 @@ _test/
 debug/
 tools/.venv/
 tools/models/
+output/
