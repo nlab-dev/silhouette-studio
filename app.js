@@ -3,7 +3,8 @@ import { fillHoles } from './mask.js';
 
 const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3';
 const TF = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.min.js';
-const SEG_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
+// 髪・顔・体・服を見分ける版（約16MB）。軽い通話用の版より、服や髪の縁が安定する
+const SEG_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite';
 // shortcut: whisper-base は軽い(約80MB)が歌声の聞き取りは粗い。ずれが多ければ whisper-small（約250MB・遅い）に上げる
 const ASR_MODEL = 'onnx-community/whisper-base_timestamped'; // 単語ごとの時刻が取れる版
 const SEG_SIZE = 640; // 輪郭を計算する画像の長辺。大きいほど輪郭がきれいだが重い
@@ -15,7 +16,7 @@ const OUTPUTS = [
 const MIME = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4', 'video/webm'].find((t) => MediaRecorder.isTypeSupported(t));
 
 const $ = (id) => document.getElementById(id);
-const VERSION = '6'; // 公開するたびに上げる（画面で新旧を見分けるため）
+const VERSION = '7'; // 公開するたびに上げる（画面で新旧を見分けるため）
 $('ver').textContent = `版 ${VERSION}`;
 const setStatus = (msg, warn = false) => { $('status').textContent = msg; $('status').className = warn ? 'warn' : ''; };
 const setProgress = (v) => { $('prog').hidden = v == null; if (v != null) $('prog').value = v; };
@@ -171,7 +172,7 @@ async function render(video, actx, timed, debug) {
   const near = new Uint8Array(gw * gh), hit = new Uint8Array(gw * gh);
   const luma = new Uint8Array(sw * sh);
   const on = new Uint8Array(sw * sh), seen = new Uint8Array(sw * sh), queue = new Int32Array(sw * sh);
-  const keep = new Uint8Array(sw * sh), last = new Uint8Array(sw * sh);
+  const keep = new Uint8Array(sw * sh), last = new Uint8Array(sw * sh), m = new Float32Array(sw * sh);
   let emaP = -1, emaB = -1;
   const stats = { frames: 0, ms: 0, flicker: 0 }, samples = [];
   let nextSample = 0;
@@ -181,7 +182,8 @@ async function render(video, actx, timed, debug) {
     segCtx.drawImage(video, 0, 0, sw, sh);
     const px = segCtx.getImageData(0, 0, sw, sh).data;
     const r = seg.segmentForVideo(segCv, (ts = Math.max(ts + 1, now)));
-    const m = r.confidenceMasks.at(-1).getAsFloat32Array(); // 最後のマスク＝人物らしさ
+    const bgConf = r.confidenceMasks[0].getAsFloat32Array(); // 0番＝背景らしさ。人物らしさ＝1−背景
+    for (let i = 0; i < m.length; i++) m[i] = 1 - bgConf[i];
     // 逆光かどうか: 人物部分と背景部分の明るさの差で判定
     let ps = 0, pn = 0, bs = 0, bn = 0;
     hit.fill(0);
