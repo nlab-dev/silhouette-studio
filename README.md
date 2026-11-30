@@ -31,12 +31,32 @@ iPhoneのSafariで開き、歌の動画を1本入れると、
   - ライフサイクル: 全オブジェクトを3日（259200秒）で削除、途中のマルチパートは1日で破棄
   - CORS: `https://zeni-silhouette.pages.dev` から `GET`/`PUT`、ヘッダー `content-type`（他の送り元は403を確認）
 - Pages プロジェクト `zeni-silhouette`（本番ブランチ `main`）。**まだ何も置いていない**
+  - 設定済み: R2バインディング `BUCKET`=`zeni-media`、`R2_ACCOUNT_ID`、`R2_BUCKET`=`zeni-media`、`MAX_PER_DAY`=10、互換日付 2026-11-30
+  - 秘密（`node dev/set-secrets.mjs` で投入。値は表示しない・何度流してもよい。無い値は送らないので既存の秘密は残る）: `PASSPHRASE` `RUNPOD_API_KEY` `R2_ACCESS_KEY_ID` `R2_SECRET_ACCESS_KEY` は投入済み（R2の鍵で zeni-media への PUT/GET/DELETE を確認）
 
-未（処理の動かし方が決まってから）:
-- R2 の APIトークン（`zeni-media` だけの読み書き）→ `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY`
-- Pages の環境変数 `PASSPHRASE` `RUNPOD_API_KEY` `RUNPOD_ENDPOINT_ID` `R2_ACCOUNT_ID` `R2_BUCKET`(=zeni-media) `R2_ACCESS_KEY_ID` `R2_SECRET_ACCESS_KEY`、R2バインディング `BUCKET`(=zeni-media)
-- RunPod: `worker/` のエンドポイント（キュー版）
-- 画面とAPIの公開（今の GitHub Pages から `zeni-silhouette.pages.dev` へ移る）
+鍵ファイル（すべて `D:\ai_tools\zeni-keys\`。gitの外）:
+| ファイル | 中身 | 使い道 |
+|---|---|---|
+| `cloudflare.env` | `CLOUDFLARE_API_TOKEN` | 設定・公開の作業用 |
+| `app.env` | `PASSPHRASE`（24文字・英数字） | アプリの合言葉。歌い手さんへはここから伝える |
+| `r2.env` | `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` | 署名付きURL用（R2 `zeni-media` だけの読み書き・無期限）。**Pages に投入済みのため手元のファイルは削除済み**。作り直すときは R2 の API トークンを再発行してここへ置き、set-secrets を流す |
+| `runpod.env` | `RUNPOD_ENDPOINT_ID` | RunPod の窓口 `zeni-silhouette` のID（2026-11-30 作成・Pages に投入済み） |
+`RUNPOD_API_KEY` は AR-View の `.env.runpod` から読む（共用・承認済み）。同じファイルの `RUNPOD_ENDPOINT_ID` は AR-View 用なので使わない。
+
+RunPod の窓口 `zeni-silhouette`（2026-11-30 作成。手順は docs/runpod-setup.md）:
+- RTX 4090・最大1台・常時0台・待機10秒・上限2400秒・FlashBoot オン・作業容量50GB・CUDA 12.4以上
+- FlashBoot はアカウントで3窓口までの枠がある（超えると月250ドルの有料枠の案内が出る）。
+  AR-View の予備（`arview-gaiheki-seg`）の FlashBoot を切って枠を空けた（ユーザー承認）
+- 初回ビルド: 約6分（2026-11-30）。warmup（`{"input":{"warmup":true}}` を /runsync）は3回とも `{"ok":true,"warmup":true}`
+  | 場面 | 往復 | 待ち（起動） | 実行 |
+  |---|---|---|---|
+  | 停止から（初回） | 98.1秒 | 92.8秒 | 1.05秒 |
+  | 直後 | 2.0秒 | 0.1秒 | 1.04秒 |
+  | 30秒休ませた後（FlashBoot） | 3.4秒 | 1.5秒 | 1.04秒 |
+
+未:
+- 画面とAPIの公開: `node dev/deploy.mjs --publish`（付けなければ準備だけ）。公開するのは `index.html` と `app.js`、それと `functions/`。
+  今の GitHub Pages から `zeni-silhouette.pages.dev` へ移る
 
 ## モデル比較（パソコン用の検証道具）
 同じ動画で複数の切り抜きモデルを並べ、0.1秒ごとのタイムライン画像を `debug/out/` に書き出す。
