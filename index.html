@@ -12,6 +12,7 @@
   h2 { font-size: 1rem; margin: 24px 0 8px; }
   .note { font-size: .85rem; opacity: .75; margin: 4px 0; }
   input[type=file] { font-size: 1rem; width: 100%; }
+  input[type=password] { width: 100%; box-sizing: border-box; font-size: 1rem; padding: 8px; border-radius: 8px; border: 1px solid #555; background: #2a2124; color: inherit; }
   textarea { width: 100%; box-sizing: border-box; min-height: 160px; font-size: 1rem; padding: 8px; border-radius: 8px; border: 1px solid #555; background: #2a2124; color: inherit; }
   .bgs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
   .bgs label { position: relative; display: block; border-radius: 10px; overflow: hidden; border: 3px solid transparent; cursor: pointer; }
@@ -26,12 +27,9 @@
   .out button { margin-top: 8px; background: #3d7a5a; }
   #status { margin-top: 16px; min-height: 1.6em; white-space: pre-line; }
   progress { width: 100%; }
-  #preview { display: block; width: 50%; margin: 12px auto; border-radius: 8px; }
   .warn { color: #ffcf6b; }
   .ver { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: .85rem; opacity: .85; margin: 0 0 8px; }
   button.small { width: auto; font-size: .85rem; padding: 6px 12px; margin: 0; background: #555; }
-  .check { display: flex; gap: 8px; align-items: center; margin-top: 20px; font-size: .9rem; }
-  .check input { width: 22px; height: 22px; }
 </style>
 </head>
 <body>
@@ -41,7 +39,7 @@
 
   <h2>1. 歌の動画を選ぶ</h2>
   <input id="video" type="file" accept="video/*" aria-label="歌の動画">
-  <p class="note">音を合わせ済みの動画を選んでください。動画はこのiPhoneの中だけで処理し、どこにも送りません。</p>
+  <p class="note">音を合わせ済みの動画を選んでください。動画は仕上げのためにクラウドへ送ります。送った動画と完成動画は3日以内に自動で消えます。</p>
 
   <h2>2. 背景を選ぶ</h2>
   <div class="bgs" id="bgs" role="radiogroup" aria-label="背景"></div>
@@ -51,19 +49,21 @@
   <h2>3. 歌詞を貼り付ける</h2>
   <textarea id="lyrics" placeholder="1行ずつ改行して貼り付け（空でもOK）" aria-label="歌詞"></textarea>
 
-  <label class="check"><input type="checkbox" id="debug"> 比較画像も作る（うまくいかない時に開発者へ送る用）</label>
+  <h2>4. 合言葉</h2>
+  <input id="pass" type="password" autocomplete="current-password" aria-label="合言葉">
+  <p class="note">一度入れれば、このiPhoneが覚えます。</p>
+
   <button id="go" disabled>仕上げる</button>
-  <p class="note">終わるまで画面を開いたままにしてください（曲の長さ＋数分かかります）。</p>
+  <p class="note">動画を送り終わるまでは画面を開いたままにしてください。そのあとは閉じても大丈夫です（数分〜十数分かかります）。</p>
 
   <div id="status" role="status" aria-live="polite"></div>
   <progress id="prog" max="1" value="0" hidden></progress>
-  <canvas id="preview" hidden aria-hidden="true"></canvas>
   <div id="out" class="out"></div>
 </main>
 <script>
   // iPhoneは表示したファイルを最大10分覚えているので、覚えた分を取り直してから開き直す
   document.getElementById('update').onclick = async () => {
-    await Promise.all(['./', 'index.html', 'app.js', 'align.js', 'mask.js'].map((f) => fetch(f, { cache: 'reload' }).catch(() => {})));
+    await Promise.all(['./', 'index.html', 'app.js'].map((f) => fetch(f, { cache: 'reload' }).catch(() => {})));
     location.replace(location.pathname + '?t=' + Date.now());
   };
 </script>
