@@ -23,13 +23,20 @@ iPhoneのSafariで開き、歌の動画を1本入れると、
 - 手元: `node dev/mock-server.mjs` → http://localhost:8788 （合言葉 `test`。外部には一切つながない）
 - 公開: 画面とAPIを同じ Cloudflare Pages プロジェクトに置く（APIは同じ場所の `/api/` を呼ぶ）。
 
-### 公開前に外部で用意するもの（Cloudflare アカウント②）
-1. R2 バケット（1つ）
-   - ライフサイクル: 全オブジェクトを3日で削除
-   - CORS: Pages の公開URLから `PUT`/`GET`、ヘッダー `Content-Type` を許可
-   - R2 の APIトークン（そのバケットだけの読み書き）→ `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY`
-2. Pages プロジェクト: 環境変数 `PASSPHRASE` `RUNPOD_API_KEY` `RUNPOD_ENDPOINT_ID` `R2_ACCOUNT_ID` `R2_BUCKET` `R2_ACCESS_KEY_ID` `R2_SECRET_ACCESS_KEY`、R2バインディング `BUCKET`
-3. RunPod: `worker/` のエンドポイント（キュー版）
+### 外部の用意（Cloudflare アカウント② `e69c8692…` のみ。他のアカウントには触れない）
+作業用の鍵は `D:\ai_tools\zeni-keys\cloudflare.env`（gitの外。R2編集＋Pages編集・アカウント②限定・2026-12-30まで）。
+
+済み（2026-11-30）:
+- R2 バケット `zeni-media`（APAC）
+  - ライフサイクル: 全オブジェクトを3日（259200秒）で削除、途中のマルチパートは1日で破棄
+  - CORS: `https://zeni-silhouette.pages.dev` から `GET`/`PUT`、ヘッダー `content-type`（他の送り元は403を確認）
+- Pages プロジェクト `zeni-silhouette`（本番ブランチ `main`）。**まだ何も置いていない**
+
+未（処理の動かし方が決まってから）:
+- R2 の APIトークン（`zeni-media` だけの読み書き）→ `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY`
+- Pages の環境変数 `PASSPHRASE` `RUNPOD_API_KEY` `RUNPOD_ENDPOINT_ID` `R2_ACCOUNT_ID` `R2_BUCKET`(=zeni-media) `R2_ACCESS_KEY_ID` `R2_SECRET_ACCESS_KEY`、R2バインディング `BUCKET`(=zeni-media)
+- RunPod: `worker/` のエンドポイント（キュー版）
+- 画面とAPIの公開（今の GitHub Pages から `zeni-silhouette.pages.dev` へ移る）
 
 ## モデル比較（パソコン用の検証道具）
 同じ動画で複数の切り抜きモデルを並べ、0.1秒ごとのタイムライン画像を `debug/out/` に書き出す。
