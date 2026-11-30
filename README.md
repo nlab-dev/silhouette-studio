@@ -32,14 +32,14 @@ iPhoneのSafariで開き、歌の動画を1本入れると、
   - CORS: `https://zeni-silhouette.pages.dev` から `GET`/`PUT`、ヘッダー `content-type`（他の送り元は403を確認）
 - Pages プロジェクト `zeni-silhouette`（本番ブランチ `main`）。**まだ何も置いていない**
   - 設定済み: R2バインディング `BUCKET`=`zeni-media`、`R2_ACCOUNT_ID`、`R2_BUCKET`=`zeni-media`、`MAX_PER_DAY`=10、互換日付 2026-11-30
-  - 秘密（`node dev/set-secrets.mjs` で投入。値は表示しない・何度流してもよい）: `PASSPHRASE` `RUNPOD_API_KEY` は投入済み
+  - 秘密（`node dev/set-secrets.mjs` で投入。値は表示しない・何度流してもよい。無い値は送らないので既存の秘密は残る）: `PASSPHRASE` `RUNPOD_API_KEY` `R2_ACCESS_KEY_ID` `R2_SECRET_ACCESS_KEY` は投入済み（R2の鍵で zeni-media への PUT/GET/DELETE を確認）
 
 鍵ファイル（すべて `D:\ai_tools\zeni-keys\`。gitの外）:
 | ファイル | 中身 | 使い道 |
 |---|---|---|
 | `cloudflare.env` | `CLOUDFLARE_API_TOKEN` | 設定・公開の作業用 |
 | `app.env` | `PASSPHRASE`（24文字・英数字） | アプリの合言葉。歌い手さんへはここから伝える |
-| `r2.env` | `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` | 署名付きURL用（R2 `zeni-media` だけの読み書き・無期限） |
+| `r2.env` | `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` | 署名付きURL用（R2 `zeni-media` だけの読み書き・無期限）。**Pages に投入済みのため手元のファイルは削除済み**。作り直すときは R2 の API トークンを再発行してここへ置き、set-secrets を流す |
 | `runpod.env` | `RUNPOD_ENDPOINT_ID` | エンドポイントを作ったら置く |
 `RUNPOD_API_KEY` は AR-View の `.env.runpod` から読む（共用・承認済み）。同じファイルの `RUNPOD_ENDPOINT_ID` は AR-View 用なので使わない。
 
