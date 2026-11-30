@@ -15,7 +15,7 @@ const OUTPUTS = [
 const MIME = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4', 'video/webm'].find((t) => MediaRecorder.isTypeSupported(t));
 
 const $ = (id) => document.getElementById(id);
-const VERSION = '5'; // 公開するたびに上げる（画面で新旧を見分けるため）
+const VERSION = '6'; // 公開するたびに上げる（画面で新旧を見分けるため）
 $('ver').textContent = `版 ${VERSION}`;
 const setStatus = (msg, warn = false) => { $('status').textContent = msg; $('status').className = warn ? 'warn' : ''; };
 const setProgress = (v) => { $('prog').hidden = v == null; if (v != null) $('prog').value = v; };
@@ -174,7 +174,7 @@ async function render(video, actx, timed, debug) {
   const keep = new Uint8Array(sw * sh), last = new Uint8Array(sw * sh);
   let emaP = -1, emaB = -1;
   const stats = { frames: 0, ms: 0, flicker: 0 }, samples = [];
-  let nextSample = video.duration / SAMPLES / 2;
+  let nextSample = 0;
   const frame = (now) => {
     if (video.ended) return;
     const t0 = performance.now();
@@ -235,9 +235,9 @@ async function render(video, actx, timed, debug) {
     }
     const ms = performance.now() - t0;
     stats.frames++; stats.ms += ms;
-    if (debug && t >= nextSample) {
-      samples.push({ t, src: snap(segCv), out: snap(outs[0].cv), backlit, pAvg, bAvg, ms, flicker });
-      nextSample += video.duration / SAMPLES;
+    if (debug && t >= nextSample && t < TL_MAX) {
+      samples.push({ t, src: snap(segCv), out: snap(outs[0].cv), backlit, flicker });
+      nextSample = (Math.floor(t / STEP) + 1) * STEP;
     }
     setProgress(t / video.duration);
     video.requestVideoFrameCallback(frame);
@@ -256,44 +256,47 @@ async function render(video, actx, timed, debug) {
   return { results, samples, info: { vw, vh, dur: video.duration, fps: stats.frames / video.duration, ms: stats.ms / (stats.frames || 1), flicker: stats.flicker / (stats.frames || 1) } };
 }
 
-// ---- 比較画像（不具合を伝える用）----
-const SAMPLES = 8;
+// ---- 比較画像（不具合を伝える用）: 0.1秒ごとのコマを、時間を縦に並べたタイムライン ----
+const STEP = 0.1, TL_MAX = 30; // shortcut: 先頭30秒(300コマ・3枚)まで。長い区間を見たくなったら開始位置を選べるようにする
+const CW = 72, CH = 128; // 1コマの大きさ
 function snap(src) {
-  const cv = Object.assign(document.createElement('canvas'), { width: 180, height: Math.round((180 * src.height) / src.width) });
-  cv.getContext('2d').drawImage(src, 0, 0, cv.width, cv.height);
+  const cv = Object.assign(document.createElement('canvas'), { width: CW, height: CH });
+  const f = Math.min(CW / src.width, CH / src.height), w = src.width * f, h = src.height * f;
+  cv.getContext('2d').drawImage(src, (CW - w) / 2, (CH - h) / 2, w, h);
   return cv;
 }
-async function makeSheet(samples, info) {
-  const BW = 180, BH = 320, G = 10, LH = 36, TOP = 64, PER = 4;
-  const rows = Math.ceil(samples.length / PER);
-  const cv = Object.assign(document.createElement('canvas'), { width: PER * (BW * 2 + G * 2) + G, height: TOP + rows * (BH + LH + G) });
-  const c = cv.getContext('2d');
-  c.fillStyle = '#222'; c.fillRect(0, 0, cv.width, cv.height);
-  c.fillStyle = '#fff'; c.font = `16px ${FONT}`;
-  c.fillText(`各組 左=元の動画 右=完成  元${info.vw}x${info.vh} ${info.dur.toFixed(1)}秒  処理${info.fps.toFixed(1)}コマ/秒 平均${info.ms.toFixed(0)}ms ちらつき${info.flicker.toFixed(2)}% 版${VERSION}`, G, 24);
-  c.fillText(navigator.userAgent.slice(0, 150), G, 48);
-  samples.forEach((s, i) => {
-    const x = G + (i % PER) * (BW * 2 + G * 2), y = TOP + Math.floor(i / PER) * (BH + LH + G);
-    for (const [k, img] of [[0, s.src], [1, s.out]]) {
-      const f = Math.min(BW / img.width, BH / img.height), w = img.width * f, h = img.height * f;
-      c.drawImage(img, x + k * (BW + G / 2) + (BW - w) / 2, y + (BH - h) / 2, w, h);
-    }
-    c.fillStyle = '#fff'; c.font = `13px ${FONT}`;
-    c.fillText(`${s.t.toFixed(1)}秒 逆光:${s.backlit ? 'はい' : 'いいえ'} 人${s.pAvg | 0}/背景${s.bAvg | 0} ${s.ms | 0}ms ちらつき${s.flicker.toFixed(1)}%`, x, y + BH + 22);
-  });
-  return new Promise((r) => cv.toBlob(r, 'image/jpeg', 0.85));
+// 1枚=10秒。列=1秒ぶん(上から0.0→0.9秒)、列の中は「左=元・右=完成」
+async function makeTimeline(frames, info) {
+  const G = 4, COL = CW * 2 + G + 10, ROW = CH + 14, TOP = 54, pages = [];
+  for (let p = 0; p * 100 < frames.length; p++) {
+    const part = frames.slice(p * 100, p * 100 + 100);
+    const cv = Object.assign(document.createElement('canvas'), { width: 10 * COL + 10, height: TOP + 10 * ROW });
+    const c = cv.getContext('2d');
+    c.fillStyle = '#222'; c.fillRect(0, 0, cv.width, cv.height);
+    c.fillStyle = '#fff'; c.font = `15px ${FONT}`;
+    c.fillText(`${p + 1}枚目 時間は各列を上→下、列は左→右(1列=1秒)  各組 左=元 右=完成  処理${info.fps.toFixed(1)}コマ/秒 平均${info.ms.toFixed(0)}ms ちらつき平均${info.flicker.toFixed(2)}% 版${VERSION}`, 10, 20);
+    c.fillText(`元${info.vw}x${info.vh} ${info.dur.toFixed(1)}秒  ${navigator.userAgent.slice(0, 110)}`, 10, 42);
+    part.forEach((f, i) => {
+      const x = 10 + Math.floor(i / 10) * COL, y = TOP + (i % 10) * ROW;
+      c.drawImage(f.src, x, y); c.drawImage(f.out, x + CW + G, y);
+      c.fillStyle = f.backlit ? '#ffcf6b' : '#fff'; c.font = `11px ${FONT}`; // 黄色=逆光と判定
+      c.fillText(`${f.t.toFixed(1)}s ち${f.flicker.toFixed(1)}%`, x, y + CH + 11);
+    });
+    pages.push(await new Promise((r) => cv.toBlob(r, 'image/jpeg', 0.85)));
+  }
+  return pages;
 }
 
-function offer({ label, name, blob }) {
-  const ext = blob.type.split('/')[1].split(';')[0];
-  const file = new File([blob], `${name}_${new Date().toISOString().slice(0, 10)}.${ext}`, { type: blob.type });
-  const btn = Object.assign(document.createElement('button'), { textContent: `${label} を保存・共有（${(blob.size / 1e6).toFixed(0)}MB）` });
+function offer({ label, name, blob, blobs = [blob] }) {
+  const day = new Date().toISOString().slice(0, 10);
+  const files = blobs.map((b, i) => new File([b], `${name}_${day}${blobs.length > 1 ? `_${i + 1}` : ''}.${b.type.split('/')[1].split(';')[0]}`, { type: b.type }));
+  const size = blobs.reduce((s, b) => s + b.size, 0);
+  const btn = Object.assign(document.createElement('button'), { textContent: `${label} を保存・共有（${(size / 1e6).toFixed(1)}MB${files.length > 1 ? `・${files.length}枚` : ''}）` });
   btn.onclick = async () => {
-    if (navigator.canShare?.({ files: [file] })) {
-      try { await navigator.share({ files: [file] }); } catch { /* 共有画面を閉じただけ */ }
+    if (navigator.canShare?.({ files })) {
+      try { await navigator.share({ files }); } catch { /* 共有画面を閉じただけ */ }
     } else {
-      const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(file), download: file.name });
-      a.click();
+      for (const file of files) Object.assign(document.createElement('a'), { href: URL.createObjectURL(file), download: file.name }).click();
     }
   };
   $('out').append(btn);
@@ -329,7 +332,7 @@ $('go').addEventListener('click', async () => {
       if (await hasLocation(r.blob)) throw new Error('完成動画に位置情報が残っていたため、書き出しを取り消しました');
     }
     results.forEach(offer);
-    if (debug) offer({ label: '比較画像（開発者に送る用・元の動画が写っています）', name: 'hikaku', blob: await makeSheet(samples, info) });
+    if (debug) offer({ label: '比較画像（開発者に送る用・元の動画が写っています）', name: 'hikaku', blobs: await makeTimeline(samples, info) });
     const notes = ['できました。下のボタンから写真に保存、または各SNSに共有できます。'];
     if (hadLoc) notes.push('元の動画には位置情報が入っていましたが、完成動画には入っていません。');
     if (!lyricOk) notes.push('歌詞の自動合わせに失敗したため、歌詞は均等な間隔で表示しています。');
