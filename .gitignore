@@ -5,3 +5,4 @@ debug/
 tools/.venv/
 tools/models/
 output/
+__pycache__/
