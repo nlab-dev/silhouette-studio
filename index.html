@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>シルエット仕上げ</title>
+<style>
+  :root { color-scheme: light dark; --accent: #e0664f; }
+  body { margin: 0; font-family: "Hiragino Sans", "Yu Gothic", sans-serif; background: #1b1416; color: #f4ece8; line-height: 1.6; }
+  main { max-width: 560px; margin: auto; padding: 16px 16px 48px; }
+  h1 { font-size: 1.3rem; margin: 8px 0 16px; }
+  h2 { font-size: 1rem; margin: 24px 0 8px; }
+  .note { font-size: .85rem; opacity: .75; margin: 4px 0; }
+  input[type=file] { font-size: 1rem; width: 100%; }
+  textarea { width: 100%; box-sizing: border-box; min-height: 160px; font-size: 1rem; padding: 8px; border-radius: 8px; border: 1px solid #555; background: #2a2124; color: inherit; }
+  .bgs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .bgs label { position: relative; display: block; border-radius: 10px; overflow: hidden; border: 3px solid transparent; cursor: pointer; }
+  .bgs input { position: absolute; opacity: 0; }
+  .bgs label:has(input:checked) { border-color: var(--accent); }
+  .bgs label:has(input:focus-visible) { outline: 2px solid #fff; }
+  .bgs canvas, .bgs .photo { display: block; width: 100%; aspect-ratio: 9/16; }
+  .bgs .photo { display: grid; place-items: center; background: #3a2e31; font-size: .9rem; text-align: center; }
+  .bgs span.name { position: absolute; left: 0; right: 0; bottom: 0; background: #0008; font-size: .8rem; text-align: center; }
+  button { width: 100%; font-size: 1.15rem; padding: 14px; border: 0; border-radius: 12px; background: var(--accent); color: #fff; font-weight: bold; margin-top: 24px; }
+  button:disabled { opacity: .4; }
+  .out button { margin-top: 8px; background: #3d7a5a; }
+  #status { margin-top: 16px; min-height: 1.6em; white-space: pre-line; }
+  progress { width: 100%; }
+  #preview { display: block; width: 50%; margin: 12px auto; border-radius: 8px; }
+  .warn { color: #ffcf6b; }
+</style>
+</head>
+<body>
+<main>
+  <h1>シルエット仕上げ</h1>
+
+  <h2>1. 歌の動画を選ぶ</h2>
+  <input id="video" type="file" accept="video/*" aria-label="歌の動画">
+  <p class="note">音を合わせ済みの動画を選んでください。動画はこのiPhoneの中だけで処理し、どこにも送りません。</p>
+
+  <h2>2. 背景を選ぶ</h2>
+  <div class="bgs" id="bgs" role="radiogroup" aria-label="背景"></div>
+  <input id="bgfile" type="file" accept="image/*" hidden aria-label="背景の写真">
+  <p class="note">写真を使うときは、自分の部屋や近所が写っていないもの（フリー素材やAIで作った画像）にしてください。</p>
+
+  <h2>3. 歌詞を貼り付ける</h2>
+  <textarea id="lyrics" placeholder="1行ずつ改行して貼り付け（空でもOK）" aria-label="歌詞"></textarea>
+
+  <button id="go" disabled>仕上げる</button>
+  <p class="note">終わるまで画面を開いたままにしてください（曲の長さ＋数分かかります）。</p>
+
+  <div id="status" role="status" aria-live="polite"></div>
+  <progress id="prog" max="1" value="0" hidden></progress>
+  <canvas id="preview" hidden aria-hidden="true"></canvas>
+  <div id="out" class="out"></div>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,264 @@
+import { alignLyrics } from './align.js';
+
+const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3';
+const TF = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.min.js';
+const SEG_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
+// shortcut: whisper-base は軽い(約80MB)が歌声の聞き取りは粗い。ずれが多ければ whisper-small（約250MB・遅い）に上げる
+const ASR_MODEL = 'onnx-community/whisper-base_timestamped'; // 単語ごとの時刻が取れる版
+const SEG_SIZE = 320; // 切り抜きを計算する画像の長辺。大きいほど輪郭がきれいだが重い
+const FONT = '"Hiragino Maru Gothic ProN", "Hiragino Sans", "Yu Gothic", sans-serif';
+const OUTPUTS = [
+  { label: '縦（TikTok・Instagram・YouTubeショート・X）', name: 'tate', w: 1080, h: 1920 },
+  { label: '横（YouTube・X）', name: 'yoko', w: 1920, h: 1080 },
+];
+const MIME = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4', 'video/webm'].find((t) => MediaRecorder.isTypeSupported(t));
+
+const $ = (id) => document.getElementById(id);
+const setStatus = (msg, warn = false) => { $('status').textContent = msg; $('status').className = warn ? 'warn' : ''; };
+const setProgress = (v) => { $('prog').hidden = v == null; if (v != null) $('prog').value = v; };
+
+// ---- 背景 ----
+function rng(seed) { return () => (seed = (seed * 16807) % 2147483647) / 2147483647; }
+function vgrad(c, w, h, stops) {
+  const g = c.createLinearGradient(0, 0, 0, h);
+  stops.forEach(([p, col]) => g.addColorStop(p, col));
+  c.fillStyle = g; c.fillRect(0, 0, w, h);
+}
+const PRESETS = {
+  夕焼け(c, w, h) {
+    vgrad(c, w, h, [[0, '#2b1638'], [0.45, '#b8405a'], [0.75, '#f08a5d'], [1, '#ffd38a']]);
+    const r = Math.min(w, h) * 0.5, x = w / 2, y = h * 0.7;
+    const s = c.createRadialGradient(x, y, 0, x, y, r);
+    s.addColorStop(0, '#fff6d0'); s.addColorStop(0.15, '#ffe0a0'); s.addColorStop(1, '#ffd27a00');
+    c.fillStyle = s; c.fillRect(0, 0, w, h);
+  },
+  夜空(c, w, h) {
+    vgrad(c, w, h, [[0, '#060816'], [0.7, '#1c2650'], [1, '#3b3f6e']]);
+    const r = rng(7); c.fillStyle = '#fff';
+    for (let i = 0; i < 250; i++) { c.globalAlpha = 0.3 + r() * 0.7; c.fillRect(r() * w, r() * h * 0.8, 1 + r() * 2.5, 1 + r() * 2.5); }
+    c.globalAlpha = 1;
+  },
+  青空(c, w, h) { vgrad(c, w, h, [[0, '#3d8fd6'], [0.6, '#8cc8f0'], [1, '#e4f3ff']]); },
+  くもり(c, w, h) { vgrad(c, w, h, [[0, '#4b5660'], [1, '#a7b1b8']]); },
+  桜(c, w, h) {
+    vgrad(c, w, h, [[0, '#f7c6d4'], [1, '#fff1f4']]);
+    const r = rng(3);
+    for (let i = 0; i < 120; i++) { c.fillStyle = `rgba(240,140,170,${0.3 + r() * 0.5})`; c.beginPath(); c.ellipse(r() * w, r() * h, 6 + r() * 10, 4 + r() * 6, r() * 3, 0, 7); c.fill(); }
+  },
+};
+let bgPhoto = null;
+function drawBg(c, w, h) {
+  const choice = document.querySelector('input[name=bg]:checked').value;
+  if (choice === 'photo' && bgPhoto) {
+    const s = Math.max(w / bgPhoto.width, h / bgPhoto.height);
+    c.drawImage(bgPhoto, (w - bgPhoto.width * s) / 2, (h - bgPhoto.height * s) / 2, bgPhoto.width * s, bgPhoto.height * s);
+  } else (PRESETS[choice] ?? PRESETS.夕焼け)(c, w, h);
+}
+function thumb(name, draw) {
+  const label = document.createElement('label');
+  const input = Object.assign(document.createElement('input'), { type: 'radio', name: 'bg', value: name, checked: name === '夕焼け' });
+  const cv = Object.assign(document.createElement('canvas'), { width: 90, height: 160 });
+  draw?.(cv.getContext('2d'), 90, 160);
+  label.append(input, cv, Object.assign(document.createElement('span'), { className: 'name', textContent: name === 'photo' ? '写真' : name }));
+  $('bgs').append(label);
+  return { input, cv };
+}
+for (const [name, fn] of Object.entries(PRESETS)) thumb(name, fn);
+const photoOpt = thumb('photo', (c, w, h) => { c.fillStyle = '#3a2e31'; c.fillRect(0, 0, w, h); c.fillStyle = '#fff'; c.font = `14px ${FONT}`; c.textAlign = 'center'; c.fillText('写真を選ぶ', w / 2, h / 2); });
+photoOpt.input.addEventListener('click', () => $('bgfile').click());
+$('bgfile').addEventListener('change', async () => {
+  const f = $('bgfile').files[0];
+  if (!f) return;
+  bgPhoto = await createImageBitmap(f);
+  const c = photoOpt.cv.getContext('2d');
+  drawBg(c, 90, 160);
+});
+
+// ---- 位置情報チェック ----
+// iPhoneの動画は位置情報を「©xyz」または「...location.ISO6709」という印で持つ
+const LOC_MARKS = [[0xa9, 0x78, 0x79, 0x7a], [...'ISO6709'].map((ch) => ch.charCodeAt(0))];
+export async function hasLocation(blob) {
+  const span = 8 << 20; // shortcut: 先頭と末尾8MBだけ見る（位置情報は動画の管理情報部分にある）。漏れが出たら全体を走査する
+  for (const part of [blob.slice(0, span), blob.slice(Math.max(span, blob.size - span))]) {
+    const b = new Uint8Array(await part.arrayBuffer());
+    for (const mk of LOC_MARKS) {
+      for (let i = b.indexOf(mk[0]); i >= 0 && i <= b.length - mk.length; i = b.indexOf(mk[0], i + 1)) {
+        if (mk.every((v, k) => b[i + k] === v)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+// ---- 歌詞のタイミング ----
+async function timeLyrics(file, lines, duration) {
+  try {
+    setStatus('歌詞のタイミングを調べています（初回は約80MBの読み込みがあります）');
+    const off = new OfflineAudioContext(1, 1, 16000); // 16kHzに変換して読む（音声認識の入力形式）
+    const buf = await off.decodeAudioData(await file.arrayBuffer());
+    const audio = new Float32Array(buf.length);
+    for (let ch = 0; ch < buf.numberOfChannels; ch++) {
+      const d = buf.getChannelData(ch);
+      for (let i = 0; i < d.length; i++) audio[i] += d[i] / buf.numberOfChannels;
+    }
+    const { pipeline } = await import(TF);
+    const asr = await pipeline('automatic-speech-recognition', ASR_MODEL, {
+      dtype: 'q8', device: 'wasm',
+      progress_callback: (p) => { if (p.status === 'progress' && p.total) setProgress(p.loaded / p.total); },
+    });
+    setStatus('歌詞のタイミングを調べています（歌声を聞き取り中）');
+    setProgress(null);
+    const out = await asr(audio, { language: 'japanese', task: 'transcribe', chunk_length_s: 30, stride_length_s: 5, return_timestamps: 'word' });
+    await asr.dispose?.();
+    const segs = (out.chunks ?? []).map((ch) => ({ start: ch.timestamp[0], end: ch.timestamp[1] ?? ch.timestamp[0] + 2, text: ch.text }));
+    console.log('asr', segs);
+    return { timed: alignLyrics(lines, segs, duration), ok: true };
+  } catch (e) {
+    console.error(e);
+    return { timed: alignLyrics(lines, [], duration), ok: false };
+  }
+}
+
+// ---- 切り抜き＋合成＋録画 ----
+function drawLyric(c, text, w, h) {
+  let size = Math.round(Math.min(w, h) * 0.065);
+  c.font = `bold ${size}px ${FONT}`;
+  const tw = c.measureText(text).width, maxW = w * 0.9;
+  if (tw > maxW) { size = Math.floor((size * maxW) / tw); c.font = `bold ${size}px ${FONT}`; }
+  c.textAlign = 'center';
+  c.shadowColor = 'rgba(0,0,0,.85)'; c.shadowBlur = size * 0.35;
+  c.fillStyle = '#fff';
+  c.fillText(text, w / 2, h > w ? h * 0.74 : h * 0.9); // 縦はSNSの操作ボタンに隠れない高さ
+  c.shadowBlur = 0;
+}
+
+async function render(video, actx, timed) {
+  setStatus('切り抜きの準備をしています');
+  const { FilesetResolver, ImageSegmenter } = await import(`${MP}/vision_bundle.mjs`);
+  const seg = await ImageSegmenter.createFromOptions(await FilesetResolver.forVisionTasks(`${MP}/wasm`), {
+    baseOptions: { modelAssetPath: SEG_MODEL, delegate: 'GPU' },
+    runningMode: 'VIDEO', outputCategoryMask: false, outputConfidenceMasks: true,
+  });
+  const vw = video.videoWidth, vh = video.videoHeight, k = SEG_SIZE / Math.max(vw, vh);
+  const sw = Math.round(vw * k), sh = Math.round(vh * k);
+  const segCv = Object.assign(document.createElement('canvas'), { width: sw, height: sh });
+  const segCtx = segCv.getContext('2d', { willReadFrequently: true });
+  const maskCv = Object.assign(document.createElement('canvas'), { width: sw, height: sh });
+  const maskCtx = maskCv.getContext('2d');
+  const img = maskCtx.createImageData(sw, sh); // RGBは0のまま＝真っ黒。透明度だけ毎コマ書き換える
+
+  const dest = actx.createMediaStreamDestination();
+  actx.createMediaElementSource(video).connect(dest); // スピーカーには出さない（処理中は無音）
+  const outs = OUTPUTS.map((o, i) => {
+    const cv = i === 0 ? $('preview') : document.createElement('canvas');
+    Object.assign(cv, { width: o.w, height: o.h });
+    const bg = Object.assign(document.createElement('canvas'), { width: o.w, height: o.h });
+    drawBg(bg.getContext('2d'), o.w, o.h);
+    const stream = new MediaStream([...cv.captureStream(30).getVideoTracks(), ...dest.stream.getAudioTracks()]);
+    const rec = new MediaRecorder(stream, { mimeType: MIME, videoBitsPerSecond: 8_000_000 });
+    const chunks = [];
+    rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+    const done = new Promise((r) => (rec.onstop = () => r(new Blob(chunks, { type: rec.mimeType || MIME }))));
+    return { ...o, cv, c: cv.getContext('2d'), bg, rec, done };
+  });
+  $('preview').hidden = false;
+
+  let ts = 0;
+  const prev = new Float32Array(sw * sh);
+  const LO = 0.15, HI = 0.45; // 逆光で暗い下半身は人物らしさが低く出るので、低めの値から黒にする
+  const frame = (now) => {
+    if (video.ended) return;
+    segCtx.drawImage(video, 0, 0, sw, sh);
+    const r = seg.segmentForVideo(segCv, (ts = Math.max(ts + 1, now)));
+    const m = r.confidenceMasks.at(-1).getAsFloat32Array(); // 最後のマスク＝人物らしさ
+    const a = img.data;
+    for (let i = 0; i < m.length; i++) {
+      const v = (prev[i] = prev[i] * 0.4 + m[i] * 0.6); // 前のコマと混ぜてチラつきを抑える
+      a[i * 4 + 3] = v < LO ? 0 : v > HI ? 255 : ((v - LO) / (HI - LO)) * 255;
+    }
+    r.close();
+    maskCtx.putImageData(img, 0, 0);
+    const t = video.currentTime;
+    const line = timed.find((l) => t >= l.start && t < l.end);
+    for (const o of outs) {
+      const s = o.h / vh, dw = vw * s; // 人物は高さを合わせて中央に置く（背景は全面）
+      o.c.drawImage(o.bg, 0, 0);
+      o.c.drawImage(maskCv, (o.w - dw) / 2, 0, dw, o.h);
+      if (line) drawLyric(o.c, line.text, o.w, o.h);
+    }
+    setProgress(t / video.duration);
+    video.requestVideoFrameCallback(frame);
+  };
+
+  video.currentTime = 0;
+  await new Promise((r) => (video.onseeked = r));
+  setStatus('仕上げています（曲の長さぶん時間がかかります）');
+  for (const o of outs) o.rec.start(1000);
+  video.requestVideoFrameCallback(frame);
+  await video.play();
+  await new Promise((r) => (video.onended = r));
+  for (const o of outs) o.rec.stop();
+  seg.close();
+  return Promise.all(outs.map(async (o) => ({ ...o, blob: await o.done })));
+}
+
+function offer({ label, name, blob }) {
+  const ext = blob.type.includes('mp4') ? 'mp4' : 'webm';
+  const file = new File([blob], `${name}_${new Date().toISOString().slice(0, 10)}.${ext}`, { type: blob.type });
+  const btn = Object.assign(document.createElement('button'), { textContent: `${label} を保存・共有（${(blob.size / 1e6).toFixed(0)}MB）` });
+  btn.onclick = async () => {
+    if (navigator.canShare?.({ files: [file] })) {
+      try { await navigator.share({ files: [file] }); } catch { /* 共有画面を閉じただけ */ }
+    } else {
+      const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(file), download: file.name });
+      a.click();
+    }
+  };
+  $('out').append(btn);
+}
+
+$('video').addEventListener('change', () => { $('go').disabled = !$('video').files[0]; });
+
+$('go').addEventListener('click', async () => {
+  const file = $('video').files[0];
+  const lines = $('lyrics').value.split('\n').map((s) => s.trim()).filter(Boolean);
+  $('go').disabled = true;
+  $('out').replaceChildren();
+  // iOSはタップした瞬間にしか「音付き再生」「画面消灯の防止」を許可しないので、ここで先に済ませる
+  const actx = new AudioContext();
+  actx.resume();
+  const video = Object.assign(document.createElement('video'), { playsInline: true, src: URL.createObjectURL(file) });
+  video.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none';
+  document.body.append(video);
+  video.play().then(() => video.pause(), () => {});
+  const wake = navigator.wakeLock?.request('screen').catch(() => null);
+
+  try {
+    setStatus('位置情報を確認しています');
+    const hadLoc = await hasLocation(file);
+    if (!video.duration) await new Promise((r, j) => { video.onloadedmetadata = r; video.onerror = () => j(new Error('この動画は読み込めませんでした')); });
+
+    let timed = [], lyricOk = true;
+    if (lines.length) ({ timed, ok: lyricOk } = await timeLyrics(file, lines, video.duration));
+
+    const results = await render(video, actx, timed);
+    for (const r of results) {
+      if (await hasLocation(r.blob)) throw new Error('完成動画に位置情報が残っていたため、書き出しを取り消しました');
+    }
+    results.forEach(offer);
+    const notes = ['できました。下のボタンから写真に保存、または各SNSに共有できます。'];
+    if (hadLoc) notes.push('元の動画には位置情報が入っていましたが、完成動画には入っていません。');
+    if (!lyricOk) notes.push('歌詞の自動合わせに失敗したため、歌詞は均等な間隔で表示しています。');
+    if (!MIME.includes('mp4')) notes.push('この端末ではMP4で書き出せなかったため、SNSによっては投稿できない場合があります。');
+    setStatus(notes.join('\n'), !lyricOk || !MIME.includes('mp4'));
+  } catch (e) {
+    console.error(e);
+    setStatus(`止まりました: ${e.message}`, true);
+  } finally {
+    setProgress(null);
+    $('go').disabled = false;
+    video.remove();
+    actx.close();
+    (await wake)?.release();
+  }
+});
