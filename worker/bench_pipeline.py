@@ -71,6 +71,9 @@ class Proc:
     def __init__(self, p, on_frame):
         self.p, self.stdin = p, Stdin(p.stdin, on_frame)
 
+    def __getattr__(self, k):  # errf / returncode など、pipeline.finish() が見るものは元の Popen へ
+        return getattr(self.p, k)
+
     def wait(self):
         t = time.perf_counter()
         r = self.p.wait()
@@ -89,12 +92,14 @@ def load_module(path):
 def bench(a):
     P = load_module(a.module)
     P.load()
-    masks = []
+    pathlib.Path(a.out).mkdir(parents=True, exist_ok=True)
+    # マスクはメモリに貯めず、1コマずつディスクへ足していく（1コマ 1080x1920/8 = 259KB）
+    mf = open(pathlib.Path(a.out) / f'masks_{a.tag}.bin', 'wb') if a.masks else None
     bg = P.background(1080, 1920, '夕焼け').astype(np.int32).sum(-1)
 
     def capture(b):  # 縦の出力コマ（歌詞なし）→ 人物＝背景より半分以上暗い画素
         f = np.frombuffer(b, np.uint8).reshape(1920, 1080, 3).astype(np.int32).sum(-1)
-        masks.append(np.packbits(f * 2 < bg))
+        mf.write(np.packbits(f * 2 < bg).tobytes())
 
     for name in ('birefnet', 'birefnet_batch', 'sam2_chunk', 'fill_holes'):
         if hasattr(P, name):
@@ -112,7 +117,14 @@ def bench(a):
     gpu_before = gpu()  # 他の処理が GPU を使っていないかの記録
     torch.cuda.reset_peak_memory_stats()
     t0 = time.perf_counter()
-    res = P.run(a.video, a.out, '夕焼け', None, [])
+    kw = {}
+    if a.mode_def:  # 試作のモードをその場で足して測る
+        P.MODES['trial'] = {**P.MODES['quality'], **json.loads(a.mode_def)}
+        kw['mode'] = 'trial'
+    elif a.mode:
+        kw['mode'] = a.mode
+    prog = []
+    res = P.run(a.video, a.out, '夕焼け', None, [], progress=lambda s, p: prog.append((round(time.perf_counter() - t0, 1), s, round(p, 3))), **kw)
     wall = time.perf_counter() - t0 - T['_capture']
     n = res['frames']
     st = {'birefnet': T['birefnet'] + T['birefnet_batch'], 'sam2': T['sam2_chunk'] - T['jpeg'], 'jpeg': T['jpeg'],
@@ -120,14 +132,20 @@ def bench(a):
     st['compose'] = wall - sum(st.values())
     out = {'tag': a.tag, 'frames': n, 'wall_s': round(wall, 2), 'sec_per_frame': round(wall / n, 4),
            'per_frame_ms': {k: round(v / n * 1000, 1) for k, v in st.items()},
-           'gpu_before': gpu_before, 'peak_vram_gb': round(torch.cuda.max_memory_allocated() / 1e9, 2), 'files': res['files']}
+           'gpu_before': gpu_before, 'peak_vram_gb': round(torch.cuda.max_memory_allocated() / 1e9, 2), 'files': res['files'], 'progress_calls': len(prog), 'first_progress': prog[:5]}
     print(json.dumps(out, ensure_ascii=False, indent=1))
-    if a.masks:
-        np.savez_compressed(pathlib.Path(a.out) / f'masks_{a.tag}.npz', m=np.stack(masks))
+    if mf:
+        mf.close()
+
+
+def open_masks(p):  # .bin は読み込まずにファイルのまま使う（古い .npz も読める）
+    if p.endswith('.npz'):
+        return np.load(p)['m']
+    return np.memmap(p, np.uint8, 'r').reshape(-1, 1080 * 1920 // 8)
 
 
 def compare(a):
-    x, y = (np.load(p)['m'] for p in a.compare)
+    x, y = (open_masks(p) for p in a.compare)
     n = min(len(x), len(y))
     print('frames', len(x), len(y))
     diff = np.array([np.unpackbits(x[i] ^ y[i]).sum() for i in range(n)]) / (1080 * 1920)
@@ -156,6 +174,8 @@ if __name__ == '__main__':
     ap.add_argument('--tag', default='run')
     ap.add_argument('--out', default=str(HERE.parent / 'debug' / 'bench'))
     ap.add_argument('--masks', action='store_true')
+    ap.add_argument('--mode', help='quality / standard / fast')
+    ap.add_argument('--mode-def', help='試作モードの JSON（例: {"step": 3, "sam2": false}）')
     ap.add_argument('--compare', nargs=2)
     ap.add_argument('--frames-out')
     a = ap.parse_args()

@@ -274,31 +274,40 @@ def overlay(canvas, layer):
 MEAN = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
 STD = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
 BATCH = 4  # BiRefNet を何コマまとめて回すか（RTX4090 で 1→4 で約1割速い。8 は速くならずメモリだけ増える）
+# 速さの切り替え。step: 何コマおきに人物の形を計算するか（間のコマは前後から補う）/ sam2: SAM2 を使うか /
+# res: BiRefNet に渡す画像の一辺（SAM2 は 1024 固定なので、sam2=True のときは 1024 のまま）
+MODES = {
+    'quality': {'step': 1, 'sam2': True, 'res': 1024},
+    'standard': {'step': 2, 'sam2': True, 'res': 1024},
+    'fast': {'step': 2, 'sam2': False, 'res': 1024},
+}
 
 
 @torch.no_grad()
-def prep(frames):
+def prep(frames, res=1024):
     """区切りの RGB コマ → 1024x1024 に伸ばして正規化した GPU 上の (N,3,1024,1024)。BiRefNet と SAM2 の共通の入力
     （以前は SAM2 用に JPEG を書いて読み直していた。その分の時間と画質の劣化をなくす）"""
-    x = torch.empty((len(frames), 3, 1024, 1024), device=DEV)
+    x = torch.empty((len(frames), 3, res, res), device=DEV)
     mean, std = MEAN.to(DEV), STD.to(DEV)
     for i in range(0, len(frames), 16):
         f = torch.from_numpy(np.stack(frames[i:i + 16])).to(DEV).permute(0, 3, 1, 2).float()
-        x[i:i + 16] = (F.interpolate(f, size=(1024, 1024), mode='bilinear', align_corners=False).round() / 255 - mean) / std  # 以前と同じく 0..255 の整数段に丸める（境目の揺れを減らす）
+        x[i:i + 16] = (F.interpolate(f, size=(res, res), mode='bilinear', align_corners=False).round() / 255 - mean) / std  # 以前と同じく 0..255 の整数段に丸める（境目の揺れを減らす）
     return x
 
 
 @torch.no_grad()
-def birefnet(x, size):
-    """x: prep() の出力 / size: (高さ, 幅)。各コマの人物らしさ(0..1)を GPU 上の (N,高さ,幅) で返す"""
+def birefnet(x, size, on=lambda f: None):
+    """x: prep() の出力 / size: (高さ, 幅) / on: 進み具合(0..1)を受け取る。各コマの人物らしさ(0..1)を GPU 上の (N,高さ,幅) で返す"""
     m = load()['birefnet']
-    out = [F.interpolate(m(x[i:i + BATCH].half())[-1].sigmoid().float(), size=size, mode='bilinear', align_corners=False)[:, 0]
-           for i in range(0, len(x), BATCH)]
+    out = []
+    for i in range(0, len(x), BATCH):
+        out.append(F.interpolate(m(x[i:i + BATCH].half())[-1].sigmoid().float(), size=size, mode='bilinear', align_corners=False)[:, 0])
+        on(min(1.0, (i + BATCH) / len(x)))
     return torch.cat(out)
 
 
-def sam2_chunk(x, seed, size):
-    """x: prep() の出力 / seed: 先頭コマの人物の形(bool, numpy)。各コマの人物らしさ(0..1)を GPU 上の (N,高さ,幅) で返す"""
+def sam2_chunk(x, seed, size, on=lambda f: None):
+    """x: prep() の出力 / seed: 先頭コマの人物の形(bool, numpy) / on: 進み具合(0..1)。各コマの人物らしさ(0..1)を GPU 上の (N,高さ,幅) で返す"""
     pred = load()['sam2']
     out = [None] * len(x)
     with torch.inference_mode(), torch.autocast(DEV, dtype=torch.bfloat16):
@@ -306,8 +315,20 @@ def sam2_chunk(x, seed, size):
         pred.add_new_mask(st, frame_idx=0, obj_id=1, mask=seed)
         for fi, _, logits in pred.propagate_in_video(st):
             out[fi] = torch.sigmoid(logits[0, 0].float())
+            on(sum(o is not None for o in out) / len(x))
         pred.reset_state(st)
     return torch.stack([o if o is not None else torch.zeros(size, device=DEV) for o in out])
+
+
+def between(p, idx, n):
+    """idx 番目のコマだけで計算した人物らしさ p から、0..n-1 の全コマ分を前後の直線補間で作る"""
+    if len(idx) == 1:
+        return p
+    t = torch.arange(n, device=p.device, dtype=torch.float32)
+    it = torch.tensor(idx, device=p.device, dtype=torch.float32)
+    k = (torch.searchsorted(it, t, right=True) - 1).clamp(0, len(idx) - 2)
+    w = ((t - it[k]) / (it[k + 1] - it[k]))[:, None, None]
+    return p[k] * (1 - w) + p[k + 1] * w
 
 
 def fill_holes(on):
@@ -319,7 +340,10 @@ def fill_holes(on):
 
 
 # ---------- 本体 ----------
-def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lambda stage, p: None):
+def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lambda stage, p: None, mode='quality'):
+    """mode: 'quality'（高品質・既定）/ 'standard'（標準）/ 'fast'（速い）。中身は MODES"""
+    cfg = MODES[mode]
+    assert cfg['res'] == 1024 or not cfg['sam2'], 'SAM2 は 1024 の入力しか受けない'
     t_start = time.time()
     load()
     out_dir = pathlib.Path(out_dir)
@@ -342,6 +366,13 @@ def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lam
         for l in timed:
             log.info('  %6.1f〜%6.1f秒 %s', l['start'], l['end'], l['text'])
     t_lyrics = time.time()
+    progress('video', 0)
+    sent = [time.time()]
+
+    def report(p):  # 区切りの途中でも進み具合を送る（送りすぎないよう1秒に1回まで）
+        if time.time() - sent[0] >= 1:
+            sent[0] = time.time()
+            progress('video', min(1.0, p))
 
     bgs = {n: torch.from_numpy(background(w, h, preset, bg_image)).to(DEV).float() for n, (w, h) in OUTPUTS.items()}
     layers = {n: {} for n in OUTPUTS}
@@ -374,17 +405,33 @@ def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lam
                 finish(encs[n], f'{n}.mp4')
                 raise
 
+    step, use_sam2 = cfg['step'], cfg['sam2']
+    # 区切りの中の時間配分の目安（RTX4090 実測 ms/コマ: BiRefNet 64 / SAM2 47 / 合成と書き出し 25）。進み具合の表示だけに使う
+    cost = [64 / step, 47 / step if use_sam2 else 0, 25]
+    cost = [c / sum(cost) for c in cost]
+
     def process(chunk, overlap):
         nonlocal keep, done, prev_mask
-        x = prep(chunk)
-        b = birefnet(x, (sh, sw))
-        seed = prev_mask.astype(bool) if overlap else (b[0] > 0.5).cpu().numpy()
-        prob = (b + sam2_chunk(x, seed, (sh, sw))) / 2
+        n = len(chunk)
+        start, new = done, n - 1 if overlap else n
+        at = lambda phase, f: report((start + new * (sum(cost[:phase]) + cost[phase] * f)) / total)
+        idx = list(range(0, n, step))
+        if idx[-1] != n - 1:
+            idx.append(n - 1)  # 区切りの最後のコマは必ず計算する（次の区切りの種になる）
+        x = prep([chunk[i] for i in idx], cfg['res'])
+        b = birefnet(x, (sh, sw), lambda f: at(0, f))
+        if use_sam2:
+            seed = prev_mask.astype(bool) if overlap else (b[0] > 0.5).cpu().numpy()
+            p = (b + sam2_chunk(x, seed, (sh, sw), lambda f: at(1, f))) / 2
+        else:
+            p = b
         del x, b
+        prob = between(p, idx, n)
+        del p
         # 1=人物 / 0=背景 / 2=迷う（前のコマのまま）。GPU で判定して区切りごとにまとめて受け取る
         state = torch.where(prob > 0.65, 1, torch.where(prob < 0.35, 0, 2)).to(torch.uint8).cpu().numpy()
         del prob
-        for i in range(len(chunk)):
+        for i in range(n):
             keep = np.where(state[i] == 2, keep, state[i])
             if overlap and i == 0:
                 continue  # 前の区切りの最後のコマ（つなぎ目用）は出力済み
@@ -392,6 +439,7 @@ def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lam
             emit(mask, done / fps)
             done += 1
             prev_mask = mask
+            at(2, (i + 1) / n)
         progress('video', min(1.0, done / total))
 
     chunk = []
@@ -421,10 +469,11 @@ if __name__ == '__main__':
     ap.add_argument('--bg', default='夕焼け')
     ap.add_argument('--bg-image')
     ap.add_argument('--lyrics', help='歌詞のテキストファイル（1行ずつ）')
+    ap.add_argument('--mode', default='quality', choices=list(MODES))
     a = ap.parse_args()
     img = cv2.cvtColor(cv2.imread(a.bg_image), cv2.COLOR_BGR2RGB) if a.bg_image else None
     lines = [l.strip() for l in pathlib.Path(a.lyrics).read_text(encoding='utf-8').splitlines() if l.strip()] if a.lyrics else []
-    res = run(a.video, a.out, a.bg, img, lines, progress=lambda s, p: print(f'{s} {p:.0%}', flush=True))
+    res = run(a.video, a.out, a.bg, img, lines, progress=lambda s, p: print(f'{s} {p:.0%}', flush=True), mode=a.mode)
     print(json.dumps({k: v for k, v in res.items() if k != 'timed'}, ensure_ascii=False, indent=1))
     for l in res['timed']:
         print(f"{l['start']:6.1f}-{l['end']:6.1f} {l['text']}")
