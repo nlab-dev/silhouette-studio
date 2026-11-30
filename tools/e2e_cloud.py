@@ -32,6 +32,7 @@ def passphrase(path):
 
 def call(method, url, token=None, body=None, data=None, headers=None, timeout=60):
     h = dict(headers or {})
+    h.setdefault('User-Agent', 'zeni-e2e-check/1.0')  # 既定の Python-urllib は Cloudflare のボット対策に弾かれる（エラー1010）
     if token:
         h['Authorization'] = f'Bearer {token}'
     if body is not None:
@@ -69,6 +70,8 @@ def main():
     ap.add_argument('--base', default='https://zeni-silhouette.pages.dev')
     ap.add_argument('--bg', default='夜空')
     ap.add_argument('--lyrics')
+    ap.add_argument('--mode', default='quality', choices=['quality', 'standard', 'fast'])
+    ap.add_argument('--keep-mic', action='store_true')
     ap.add_argument('--keys', default=str(KEYS))
     ap.add_argument('--timeout-min', type=float, default=60)
     a = ap.parse_args()
@@ -91,7 +94,7 @@ def main():
     t['uploaded'] = time.time()
     print(f'アップロード OK（{src.stat().st_size / 1e6:.1f}MB・{t["uploaded"] - t["start"]:.0f}秒）')
 
-    st, r = call('POST', f'{a.base}/api/jobs/{job}/run', token, body={'background': {'preset': a.bg}, 'lyrics': lines})
+    st, r = call('POST', f'{a.base}/api/jobs/{job}/run', token, body={'background': {'preset': a.bg}, 'lyrics': lines, 'mode': a.mode, 'keep_mic': a.keep_mic})
     if st != 202:
         raise SystemExit(f'処理を頼めませんでした: {st} {r}')
     print('処理依頼 OK')
