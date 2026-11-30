@@ -5,7 +5,7 @@ const TF = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/tr
 const SEG_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
 // shortcut: whisper-base は軽い(約80MB)が歌声の聞き取りは粗い。ずれが多ければ whisper-small（約250MB・遅い）に上げる
 const ASR_MODEL = 'onnx-community/whisper-base_timestamped'; // 単語ごとの時刻が取れる版
-const SEG_SIZE = 320; // 切り抜きを計算する画像の長辺。大きいほど輪郭がきれいだが重い
+const SEG_SIZE = 640; // 輪郭を計算する画像の長辺。大きいほど輪郭がきれいだが重い
 const FONT = '"Hiragino Maru Gothic ProN", "Hiragino Sans", "Yu Gothic", sans-serif';
 const OUTPUTS = [
   { label: '縦（TikTok・Instagram・YouTubeショート・X）', name: 'tate', w: 1080, h: 1920 },
@@ -136,7 +136,7 @@ async function render(video, actx, timed) {
   setStatus('切り抜きの準備をしています');
   const { FilesetResolver, ImageSegmenter } = await import(`${MP}/vision_bundle.mjs`);
   const seg = await ImageSegmenter.createFromOptions(await FilesetResolver.forVisionTasks(`${MP}/wasm`), {
-    baseOptions: { modelAssetPath: SEG_MODEL, delegate: 'GPU' },
+    baseOptions: { modelAssetPath: SEG_MODEL, delegate: 'CPU' }, // iPhoneのGPU経由は値が粗くなる恐れがあるためCPU
     runningMode: 'VIDEO', outputCategoryMask: false, outputConfidenceMasks: true,
   });
   const vw = video.videoWidth, vh = video.videoHeight, k = SEG_SIZE / Math.max(vw, vh);
@@ -164,17 +164,41 @@ async function render(video, actx, timed) {
   $('preview').hidden = false;
 
   let ts = 0;
-  const prev = new Float32Array(sw * sh);
-  const LO = 0.15, HI = 0.45; // 逆光で暗い下半身は人物らしさが低く出るので、低めの値から黒にする
+  const C = 16, gw = Math.ceil(sw / C), gh = Math.ceil(sh / C); // 人物の「近く」を16px単位のマスで持つ
+  const near = new Uint8Array(gw * gh), hit = new Uint8Array(gw * gh);
+  const luma = new Uint8Array(sw * sh);
   const frame = (now) => {
     if (video.ended) return;
     segCtx.drawImage(video, 0, 0, sw, sh);
+    const px = segCtx.getImageData(0, 0, sw, sh).data;
     const r = seg.segmentForVideo(segCv, (ts = Math.max(ts + 1, now)));
     const m = r.confidenceMasks.at(-1).getAsFloat32Array(); // 最後のマスク＝人物らしさ
+    // 逆光かどうか: 人物部分と背景部分の明るさの差で判定
+    let ps = 0, pn = 0, bs = 0, bn = 0;
+    hit.fill(0);
+    for (let i = 0; i < m.length; i++) {
+      const l = (luma[i] = (px[i * 4] * 77 + px[i * 4 + 1] * 150 + px[i * 4 + 2] * 29) >> 8);
+      if (m[i] > 0.7) { ps += l; pn++; } else if (m[i] < 0.2) { bs += l; bn++; }
+      if (m[i] > 0.3) hit[((i / sw / C) | 0) * gw + (((i % sw) / C) | 0)] = 1;
+    }
+    const pAvg = ps / (pn || 1), bAvg = bs / (bn || 1);
+    const backlit = pn > 0 && bAvg - pAvg > 50;
+    const dark = (pAvg + bAvg) / 2;
+    // 人物のマスを上下左右1マス広げた範囲＝「人物の近く」（離れた暗い家具や窓枠は拾わない）
+    for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) {
+      let v = 0;
+      for (let dy = -1; dy <= 1 && !v; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const yy = y + dy, xx = x + dx;
+        if (yy >= 0 && yy < gh && xx >= 0 && xx < gw && hit[yy * gw + xx]) { v = 1; break; }
+      }
+      near[y * gw + x] = v;
+    }
+    // 半透明は作らない（モヤの原因）。逆光なら「人物の近くの暗い画素」をそのまま輪郭に使う
     const a = img.data;
     for (let i = 0; i < m.length; i++) {
-      const v = (prev[i] = prev[i] * 0.4 + m[i] * 0.6); // 前のコマと混ぜてチラつきを抑える
-      a[i * 4 + 3] = v < LO ? 0 : v > HI ? 255 : ((v - LO) / (HI - LO)) * 255;
+      const isNear = near[((i / sw / C) | 0) * gw + (((i % sw) / C) | 0)];
+      const on = backlit ? isNear && luma[i] < dark : m[i] > 0.5;
+      a[i * 4 + 3] = on ? 255 : 0;
     }
     r.close();
     maskCtx.putImageData(img, 0, 0);
