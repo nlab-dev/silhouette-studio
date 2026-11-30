@@ -312,28 +312,36 @@ def birefnet(x, size, on=lambda f: None):
     return torch.cat(out)
 
 
-def sam2_chunk(x, seed, size, on=lambda f: None, boxes=()):
+def sam2_chunk(x, seed, size, on=lambda f: None, boxes=(), masks=()):
     """x: prep() の出力 / seed: 先頭コマの人物の形(bool, numpy) / on: 進み具合(0..1)
-    boxes: 先頭コマのマイク類の枠（「マイクを残す」のとき。props.detect の結果）。人とは別の物として一緒に追いかける。
-    戻り値: (人物らしさ, マイク類らしさ or None)。どちらも GPU 上の (N,高さ,幅)、0..1"""
+    masks: 前の区切りの最後のコマでのマイク類の形（bool, numpy）。区切りをまたいでも同じ物を追いかけ続ける
+    boxes: 先頭コマで新しく見つけたマイク類の枠（props.new_boxes の結果）。人とは別の物として一緒に追いかける。
+    戻り値: (人物らしさ, マイク類らしさ or None, 最後のコマでのマイク類1つずつの形[bool numpy])。らしさは GPU 上の (N,高さ,幅)、0..1"""
     pred = load()['sam2']
-    out, props_out = [None] * len(x), [None] * len(x)
+    out, props_out, last = [None] * len(x), [None] * len(x), []
+    n_props = len(masks) + len(boxes)
     with torch.inference_mode(), torch.autocast(DEV, dtype=torch.bfloat16):
         st = pred.init_state(video_path=(x, *size))  # load() で差し替えた読み込み口に、コマをそのまま渡す
         pred.add_new_mask(st, frame_idx=0, obj_id=1, mask=seed)
+        for j, m in enumerate(masks):
+            pred.add_new_mask(st, frame_idx=0, obj_id=2 + j, mask=m)
         for j, b in enumerate(boxes):
-            pred.add_new_points_or_box(st, frame_idx=0, obj_id=2 + j, box=b)
+            pred.add_new_points_or_box(st, frame_idx=0, obj_id=2 + len(masks) + j, box=b)
         for fi, ids, logits in pred.propagate_in_video(st):
             p = torch.sigmoid(logits[:, 0].float())
             ids = list(ids)
             out[fi] = p[ids.index(1)]
             if len(ids) > 1:
-                props_out[fi] = p[[n for n, o in enumerate(ids) if o != 1]].amax(0)
+                pp = p[[n for n, o in enumerate(ids) if o != 1]]
+                pp = pp * ((pp > 0.5).float().mean((1, 2)) <= props.MAX_AREA)[:, None, None]  # 画面の大半に広がった物は捨てる
+                props_out[fi] = pp.amax(0)
+                if fi == len(x) - 1:
+                    last = list((pp > 0.5).cpu().numpy())
             on(sum(o is not None for o in out) / len(x))
         pred.reset_state(st)
     zero = torch.zeros(size, device=DEV)
     person = torch.stack([o if o is not None else zero for o in out])
-    return person, (torch.stack([o if o is not None else zero for o in props_out]) if len(boxes) else None)
+    return person, (torch.stack([o if o is not None else zero for o in props_out]) if n_props else None), last
 
 
 def between(p, idx, n):
@@ -399,7 +407,7 @@ def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lam
     encs = {n: encoder(src, out_dir / f'{n}.mp4', w, h, fps, info['audio']) for n, (w, h) in OUTPUTS.items()}
 
     keep = np.zeros((sh, sw), np.uint8)
-    done, prev_frame, prev_mask = 0, None, None
+    done, prev_frame, prev_mask, prev_props = 0, None, None, []
 
     @torch.no_grad()
     def emit(mask, t):  # 合成は GPU（CPU の numpy だと縦横2本で1コマ約70ms かかっていた）
@@ -435,7 +443,7 @@ def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lam
         return idx if idx[-1] == n - 1 else idx + [n - 1]
 
     def process(chunk, overlap):
-        nonlocal keep, done, prev_mask
+        nonlocal keep, done, prev_mask, prev_props
         n = len(chunk)
         start, new = done, n - 1 if overlap else n
         at = lambda phase, f: report((start + new * (sum(cost[:phase]) + cost[phase] * f)) / total)
@@ -445,15 +453,18 @@ def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lam
         x = prep([chunk[i] for i in need], cfg['res'])
         sub = lambda idx: x if len(idx) == len(need) else x[[pos[i] for i in idx]]
         prob = between(birefnet(sub(bi), (sh, sw), lambda f: at(0, f)), bi, n)
+        pmask = None
         if sstep:
             seed = prev_mask.astype(bool) if overlap else (prob[0] > 0.5).cpu().numpy()
-            boxes = props.detect(chunk[0], person=seed) if keep_mic else ()
+            carry = [m for m in prev_props if m.sum() >= 50] if overlap else []  # 消えかけた物・捨てた物（面積0）は引き継がない
+            boxes = props.new_boxes(props.detect(chunk[0], person=seed), carry) if keep_mic else ()
             if keep_mic:
-                log.info('マイク類: %dコマ目で%d個見つけた', start, len(boxes))
-            person, prop = sam2_chunk(sub(si), seed, (sh, sw), lambda f: at(1, f), boxes)
+                log.info('マイク類: %dコマ目で 引き継ぎ%d個(面積%s)＋新しく%d個 %s', start, len(carry),
+                         [f'{m.mean():.1%}' for m in carry], len(boxes), np.round(boxes).astype(int).tolist())
+            person, prop, prev_props = sam2_chunk(sub(si), seed, (sh, sw), lambda f: at(1, f), boxes, carry)
             prob = (prob + between(person, si, n)) / 2
-            if prop is not None:  # マイク類は人の形に重ねて黒くする（人物らしさの計算には混ぜない）
-                prob = torch.maximum(prob, between(prop, si, n))
+            if prop is not None:  # マイク類は人の形を整えた後に重ねる（穴埋めに混ぜると、手がマイクに触れた時に間の背景まで黒くなる）
+                pmask = (between(prop, si, n) > 0.5).to(torch.uint8).cpu().numpy()  # shortcut: 揺れ止めなしの単純な二値化。ちらつくなら人と同じ揺れ止めに
         del x
         # 1=人物 / 0=背景 / 2=迷う（前のコマのまま）。GPU で判定して区切りごとにまとめて受け取る
         state = torch.where(prob > 0.65, 1, torch.where(prob < 0.35, 0, 2)).to(torch.uint8).cpu().numpy()
@@ -463,9 +474,11 @@ def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lam
             if overlap and i == 0:
                 continue  # 前の区切りの最後のコマ（つなぎ目用）は出力済み
             mask = fill_holes(keep.copy())
+            prev_mask = mask  # 次の区切りの人物の種（マイク類は含めない）
+            if pmask is not None:
+                mask = mask | pmask[i]
             emit(mask, done / fps)
             done += 1
-            prev_mask = mask
             at(2, (i + 1) / n)
         progress('video', min(1.0, done / total))
 
