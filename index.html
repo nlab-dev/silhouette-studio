@@ -29,6 +29,10 @@
   progress { width: 100%; }
   .warn { color: #ffcf6b; }
   .ver { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: .85rem; opacity: .85; margin: 0 0 8px; }
+  .check { display: flex; gap: 8px; align-items: center; font-size: 1rem; }
+  .check input { width: 22px; height: 22px; }
+  .field { display: block; margin-top: 12px; }
+  select { width: 100%; font-size: 1rem; padding: 8px; border-radius: 8px; border: 1px solid #555; background: #2a2124; color: inherit; }
   button.small { width: auto; font-size: .85rem; padding: 6px 12px; margin: 0; background: #555; }
 </style>
 </head>
@@ -49,7 +53,17 @@
   <h2>3. 歌詞を貼り付ける</h2>
   <textarea id="lyrics" placeholder="1行ずつ改行して貼り付け（空でもOK）" aria-label="歌詞"></textarea>
 
-  <h2>4. 合言葉</h2>
+  <h2>4. 仕上げの設定</h2>
+  <label class="check"><input type="checkbox" id="keepmic"> マイクを残す</label>
+  <p class="note">マイク・スタンド・ポップガードも、人と一緒に黒く残します。</p>
+  <label for="mode" class="field">仕上がり</label>
+  <select id="mode">
+    <option value="quality" selected>高品質（時間がかかる）</option>
+    <option value="standard">標準</option>
+    <option value="fast">速い（輪郭が少し粗くなることがある）</option>
+  </select>
+
+  <h2>5. 合言葉</h2>
   <input id="pass" type="password" autocomplete="current-password" aria-label="合言葉">
   <p class="note">一度入れれば、このiPhoneが覚えます。</p>
 

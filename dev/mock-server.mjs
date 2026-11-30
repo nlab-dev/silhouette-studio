@@ -19,8 +19,10 @@ export class MemBucket {
   async delete(keys) { for (const k of [keys].flat()) this.objects.delete(k); }
 }
 
-/** RunPodの偽物。/run を受けてから 2秒待機 → lyrics 3秒 → video 6秒 → 完了（元動画を完成品として書く） */
-export function mockRunpod(bucket, realFetch = fetch) {
+/** RunPodの偽物。/run を受けてから 2秒待機 → lyrics 3秒 → video 6秒 → 完了（元動画を完成品として書く）。
+ *  仕上がり(mode)が速いほど video を短くする。log を渡すと受け取った設定を出す */
+const VIDEO_SEC = { quality: 6, standard: 4, fast: 2 };
+export function mockRunpod(bucket, realFetch = fetch, log = () => {}) {
   const jobs = new Map();
   return async (url, init = {}) => {
     const u = new URL(String(url));
@@ -28,7 +30,9 @@ export function mockRunpod(bucket, realFetch = fetch) {
     const res = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
     if (u.pathname.endsWith('/run')) {
       const id = `rp-${jobs.size + 1}`;
-      jobs.set(id, { t0: Date.now(), input: JSON.parse(init.body).input });
+      const input = JSON.parse(init.body).input;
+      jobs.set(id, { t0: Date.now(), input });
+      log(`mock run: mode=${input.mode} keep_mic=${input.keep_mic} lyrics=${input.lyrics.length}行 background=${JSON.stringify(input.background).slice(0, 40)}`);
       return res(200, { id, status: 'IN_QUEUE' });
     }
     const id = u.pathname.split('/').pop();
@@ -37,22 +41,23 @@ export function mockRunpod(bucket, realFetch = fetch) {
     const s = (Date.now() - j.t0) / 1000;
     if (s < 2) return res(200, { id, status: 'IN_QUEUE' });
     if (s < 5) return res(200, { id, status: 'IN_PROGRESS', output: { stage: 'lyrics', progress: (s - 2) / 3 } });
-    if (s < 11) return res(200, { id, status: 'IN_PROGRESS', output: { stage: 'video', progress: (s - 5) / 6 } });
+    const v = VIDEO_SEC[j.input.mode] ?? 6;
+    if (s < 5 + v) return res(200, { id, status: 'IN_PROGRESS', output: { stage: 'video', progress: (s - 5) / v } });
     const jid = j.input.job_id;
     const src = await bucket.get(`in/${jid}/video`);
     if (src) for (const n of ['tate', 'yoko']) await bucket.put(`out/${jid}/${n}.mp4`, src.bytes, { type: 'video/mp4' });
-    return res(200, { id, status: 'COMPLETED', output: { ok: true, duration: 12.3, stats: {} } });
+    return res(200, { id, status: 'COMPLETED', output: { ok: true, duration: 12.3, stats: { mode: j.input.mode, keep_mic: j.input.keep_mic } } });
   };
 }
 
-const PORT = 8788;
+const PORT = Number(process.env.PORT) || 8788; // 別の模擬サーバーと重なるときは PORT で変える
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.json': 'application/json' };
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === normalize(process.argv[1])) {
   const { onRequest } = await import('../functions/api/[[path]].js');
   const bucket = new MemBucket();
-  globalThis.fetch = mockRunpod(bucket);
+  globalThis.fetch = mockRunpod(bucket, fetch, console.log);
   const env = {
     PASSPHRASE: 'test', RUNPOD_API_KEY: 'x', RUNPOD_ENDPOINT_ID: 'mock', MAX_PER_DAY: '50',
     R2_ENDPOINT: `http://localhost:${PORT}/r2`, R2_BUCKET: 'zeni', R2_ACCESS_KEY_ID: 'k', R2_SECRET_ACCESS_KEY: 's', BUCKET: bucket,

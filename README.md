@@ -13,7 +13,7 @@ iPhoneのSafariで開き、歌の動画を1本入れると、
 - index.html / app.js … 画面（アップロード・待機・保存）
 - functions/api/[[path]].js … 受け渡しAPI（Cloudflare Pages Functions）。設定する環境変数は先頭のコメント
   - `POST /api/jobs` → `job_id` とR2への署名付きPUT（動画・背景写真）
-  - `POST /api/jobs/{id}/run` → 背景・歌詞を受けて RunPod `/run`
+  - `POST /api/jobs/{id}/run` → 背景・歌詞・`keep_mic`（マイクを残す。既定 false）・`mode`（`quality`/`standard`/`fast`。既定 quality）を受けて RunPod `/run`。知らない値は400
   - `GET /api/jobs/{id}` → 進み具合。完了なら完成動画の署名付きGET
 - dev/mock-server.mjs … 手元確認用。R2とRunPodを偽物にして、画面とAPIを1つのポートで出す
 - align.js / mask.js … 端末内処理の頃の部品（画面からはもう使っていない）
@@ -21,6 +21,7 @@ iPhoneのSafariで開き、歌の動画を1本入れると、
 ## 動かす
 - テスト: `node --test`（APIは R2・RunPod を偽物にして確認。署名は AWS 公式の例と一致することを確認）
 - 手元: `node dev/mock-server.mjs` → http://localhost:8788 （合言葉 `test`。外部には一切つながない）
+  - 番号を変えるときは環境変数 `PORT`。模擬RunPodは受け取った `mode`・`keep_mic` をログに出し、`mode` が速いほど早く終わる
 - 公開: 画面とAPIを同じ Cloudflare Pages プロジェクトに置く（APIは同じ場所の `/api/` を呼ぶ）。
 
 ### 外部の用意（Cloudflare アカウント② `e69c8692…` のみ。他のアカウントには触れない）
