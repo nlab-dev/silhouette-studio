@@ -175,7 +175,7 @@ if __name__ == '__main__':
     ap.add_argument('--out', default=str(HERE.parent / 'debug' / 'bench'))
     ap.add_argument('--masks', action='store_true')
     ap.add_argument('--mode', help='quality / standard / fast')
-    ap.add_argument('--mode-def', help='試作モードの JSON（例: {"step": 3, "sam2": false}）')
+    ap.add_argument('--mode-def', help='試作モードの JSON（例: {"birefnet_step": 2, "sam2_step": 2}。0=そのモデルを使わない）')
     ap.add_argument('--compare', nargs=2)
     ap.add_argument('--frames-out')
     a = ap.parse_args()
