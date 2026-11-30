@@ -15,6 +15,8 @@ const OUTPUTS = [
 const MIME = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4', 'video/webm'].find((t) => MediaRecorder.isTypeSupported(t));
 
 const $ = (id) => document.getElementById(id);
+const VERSION = '4'; // 公開するたびに上げる（画面で新旧を見分けるため）
+$('ver').textContent = `版 ${VERSION}`;
 const setStatus = (msg, warn = false) => { $('status').textContent = msg; $('status').className = warn ? 'warn' : ''; };
 const setProgress = (v) => { $('prog').hidden = v == null; if (v != null) $('prog').value = v; };
 

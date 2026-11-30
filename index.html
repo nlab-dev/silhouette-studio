@@ -28,6 +28,8 @@
   progress { width: 100%; }
   #preview { display: block; width: 50%; margin: 12px auto; border-radius: 8px; }
   .warn { color: #ffcf6b; }
+  .ver { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: .85rem; opacity: .85; margin: 0 0 8px; }
+  button.small { width: auto; font-size: .85rem; padding: 6px 12px; margin: 0; background: #555; }
   .check { display: flex; gap: 8px; align-items: center; margin-top: 20px; font-size: .9rem; }
   .check input { width: 22px; height: 22px; }
 </style>
@@ -35,6 +37,7 @@
 <body>
 <main>
   <h1>シルエット仕上げ</h1>
+  <p class="ver"><span id="ver">版: 古い版です。右のボタンを押してください</span> <button id="update" type="button" class="small">最新版に更新</button></p>
 
   <h2>1. 歌の動画を選ぶ</h2>
   <input id="video" type="file" accept="video/*" aria-label="歌の動画">
@@ -57,6 +60,13 @@
   <canvas id="preview" hidden aria-hidden="true"></canvas>
   <div id="out" class="out"></div>
 </main>
+<script>
+  // iPhoneは表示したファイルを最大10分覚えているので、覚えた分を取り直してから開き直す
+  document.getElementById('update').onclick = async () => {
+    await Promise.all(['./', 'index.html', 'app.js', 'align.js', 'mask.js'].map((f) => fetch(f, { cache: 'reload' }).catch(() => {})));
+    location.replace(location.pathname + '?t=' + Date.now());
+  };
+</script>
 <script type="module" src="app.js"></script>
 </body>
 </html>
