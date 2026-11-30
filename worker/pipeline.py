@@ -274,13 +274,18 @@ def overlay(canvas, layer):
 MEAN = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
 STD = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
 BATCH = 4  # BiRefNet を何コマまとめて回すか（RTX4090 で 1→4 で約1割速い。8 は速くならずメモリだけ増える）
-# 速さの切り替え。step: 何コマおきに人物の形を計算するか（間のコマは前後から補う）/ sam2: SAM2 を使うか /
-# res: BiRefNet に渡す画像の一辺（SAM2 は 1024 固定なので、sam2=True のときは 1024 のまま）
+# 速さの切り替え。birefnet_step / sam2_step: 何コマおきにそのモデルで計算するか（間のコマは前後から直線で補う。0=使わない）
+# res: BiRefNet に渡す画像の一辺（SAM2 は 1024 固定なので、SAM2 を使うときは 1024 のまま）
 MODES = {
-    'quality': {'step': 1, 'sam2': True, 'res': 1024},
-    'standard': {'step': 2, 'sam2': True, 'res': 1024},
-    'fast': {'step': 2, 'sam2': False, 'res': 1024},
+    'quality': {'birefnet_step': 1, 'sam2_step': 1, 'res': 1024},
+    'standard': {'birefnet_step': 2, 'sam2_step': 2, 'res': 1024},
+    'fast': {'birefnet_step': 3, 'sam2_step': 3, 'res': 1024},
 }
+# 実測（RTX4090、20秒の歌・33秒のダンス、高品質との形の差＝変化した画素の平均）:
+#   quality 0.13-0.14秒/コマ / standard 0.08秒・歌 0.10%・ダンス 0.89% / fast 0.06-0.08秒・歌 0.15%・ダンス 1.21%
+#   間引くと、速い動きのコマで手足が1コマ前の位置に残る（歌の動画ではほぼ出ない）。
+#   SAM2 を外すと背景の横長の物を人物と取り違える（歌 0.8%）ので使わない。
+#   BiRefNet だけ間引く（birefnet_step 2, sam2_step 1）は差が小さい（歌 0.05%・ダンス 0.23%）が 1割強しか速くならない。
 
 
 @torch.no_grad()
@@ -343,7 +348,7 @@ def fill_holes(on):
 def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lambda stage, p: None, mode='quality'):
     """mode: 'quality'（高品質・既定）/ 'standard'（標準）/ 'fast'（速い）。中身は MODES"""
     cfg = MODES[mode]
-    assert cfg['res'] == 1024 or not cfg['sam2'], 'SAM2 は 1024 の入力しか受けない'
+    assert cfg['res'] == 1024 or not cfg['sam2_step'], 'SAM2 は 1024 の入力しか受けない'
     t_start = time.time()
     load()
     out_dir = pathlib.Path(out_dir)
@@ -405,29 +410,30 @@ def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lam
                 finish(encs[n], f'{n}.mp4')
                 raise
 
-    step, use_sam2 = cfg['step'], cfg['sam2']
+    bstep, sstep = cfg['birefnet_step'], cfg['sam2_step']
     # 区切りの中の時間配分の目安（RTX4090 実測 ms/コマ: BiRefNet 64 / SAM2 47 / 合成と書き出し 25）。進み具合の表示だけに使う
-    cost = [64 / step, 47 / step if use_sam2 else 0, 25]
+    cost = [64 / bstep, 47 / sstep if sstep else 0, 25]
     cost = [c / sum(cost) for c in cost]
+
+    def pick(n, step):  # 計算するコマ。区切りの最後は必ず入れる（次の区切りの種になる）
+        idx = list(range(0, n, step))
+        return idx if idx[-1] == n - 1 else idx + [n - 1]
 
     def process(chunk, overlap):
         nonlocal keep, done, prev_mask
         n = len(chunk)
         start, new = done, n - 1 if overlap else n
         at = lambda phase, f: report((start + new * (sum(cost[:phase]) + cost[phase] * f)) / total)
-        idx = list(range(0, n, step))
-        if idx[-1] != n - 1:
-            idx.append(n - 1)  # 区切りの最後のコマは必ず計算する（次の区切りの種になる）
-        x = prep([chunk[i] for i in idx], cfg['res'])
-        b = birefnet(x, (sh, sw), lambda f: at(0, f))
-        if use_sam2:
-            seed = prev_mask.astype(bool) if overlap else (b[0] > 0.5).cpu().numpy()
-            p = (b + sam2_chunk(x, seed, (sh, sw), lambda f: at(1, f))) / 2
-        else:
-            p = b
-        del x, b
-        prob = between(p, idx, n)
-        del p
+        bi, si = pick(n, bstep), (pick(n, sstep) if sstep else [])
+        need = sorted(set(bi) | set(si))
+        pos = {f: k for k, f in enumerate(need)}
+        x = prep([chunk[i] for i in need], cfg['res'])
+        sub = lambda idx: x if len(idx) == len(need) else x[[pos[i] for i in idx]]
+        prob = between(birefnet(sub(bi), (sh, sw), lambda f: at(0, f)), bi, n)
+        if sstep:
+            seed = prev_mask.astype(bool) if overlap else (prob[0] > 0.5).cpu().numpy()
+            prob = (prob + between(sam2_chunk(sub(si), seed, (sh, sw), lambda f: at(1, f)), si, n)) / 2
+        del x
         # 1=人物 / 0=背景 / 2=迷う（前のコマのまま）。GPU で判定して区切りごとにまとめて受け取る
         state = torch.where(prob > 0.65, 1, torch.where(prob < 0.35, 0, 2)).to(torch.uint8).cpu().numpy()
         del prob
