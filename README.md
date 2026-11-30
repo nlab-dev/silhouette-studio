@@ -47,6 +47,12 @@ RunPod の窓口 `zeni-silhouette`（2026-11-30 作成。手順は docs/runpod-s
 - RTX 4090・最大1台・常時0台・待機10秒・上限2400秒・FlashBoot オン・作業容量50GB・CUDA 12.4以上
 - FlashBoot はアカウントで3窓口までの枠がある（超えると月250ドルの有料枠の案内が出る）。
   AR-View の予備（`arview-gaiheki-seg`）の FlashBoot を切って枠を空けた（ユーザー承認）
+- 初回ビルド: 約6分（2026-11-30）。warmup（`{"input":{"warmup":true}}` を /runsync）は3回とも `{"ok":true,"warmup":true}`
+  | 場面 | 往復 | 待ち（起動） | 実行 |
+  |---|---|---|---|
+  | 停止から（初回） | 98.1秒 | 92.8秒 | 1.05秒 |
+  | 直後 | 2.0秒 | 0.1秒 | 1.04秒 |
+  | 30秒休ませた後（FlashBoot） | 3.4秒 | 1.5秒 | 1.04秒 |
 
 未:
 - 画面とAPIの公開: `node dev/deploy.mjs --publish`（付けなければ準備だけ）。公開するのは `index.html` と `app.js`、それと `functions/`。
