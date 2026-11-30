@@ -17,12 +17,12 @@ import pathlib
 import re
 import shutil
 import subprocess
-import tempfile
 import time
 
 import cv2
 import numpy as np
 import torch
+import torch.nn.functional as F
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from align import align_lyrics
@@ -58,6 +58,11 @@ def load():
         return _M
     from transformers import AutoModelForImageSegmentation, pipeline as hf_pipeline
     from sam2.build_sam import build_sam2_video_predictor
+    import sam2.sam2_video_predictor as svp
+    # SAM2 は本来 JPEG のフォルダか mp4 しか受けない。init_state に (正規化済みコマ, 高さ, 幅) を直接渡せるようにする
+    # shortcut: SAM2 の固定コミット(2b90b9f)の init_state 内部に依存。SAM2 を上げるときはこの差し替えを見直す
+    orig = svp.load_video_frames
+    svp.load_video_frames = lambda video_path, **k: video_path if isinstance(video_path, tuple) else orig(video_path=video_path, **k)
     _M['birefnet'] = AutoModelForImageSegmentation.from_pretrained(
         BIREFNET_REPO, revision=BIREFNET_REV, trust_remote_code=True).to(DEV).eval().half()
     _M['sam2'] = build_sam2_video_predictor(SAM2_CFG, str(MODEL_DIR / SAM2_CKPT), device=DEV)
@@ -215,34 +220,41 @@ def overlay(canvas, layer):
 # ---------- 人物の形 ----------
 MEAN = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
 STD = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+BATCH = 4  # BiRefNet を何コマまとめて回すか（RTX4090 で 1→4 で約1割速い。8 は速くならずメモリだけ増える）
 
 
 @torch.no_grad()
-def birefnet(rgb):
+def prep(frames):
+    """区切りの RGB コマ → 1024x1024 に伸ばして正規化した GPU 上の (N,3,1024,1024)。BiRefNet と SAM2 の共通の入力
+    （以前は SAM2 用に JPEG を書いて読み直していた。その分の時間と画質の劣化をなくす）"""
+    x = torch.empty((len(frames), 3, 1024, 1024), device=DEV)
+    mean, std = MEAN.to(DEV), STD.to(DEV)
+    for i in range(0, len(frames), 16):
+        f = torch.from_numpy(np.stack(frames[i:i + 16])).to(DEV).permute(0, 3, 1, 2).float()
+        x[i:i + 16] = (F.interpolate(f, size=(1024, 1024), mode='bilinear', align_corners=False).round() / 255 - mean) / std  # 以前と同じく 0..255 の整数段に丸める（境目の揺れを減らす）
+    return x
+
+
+@torch.no_grad()
+def birefnet(x, size):
+    """x: prep() の出力 / size: (高さ, 幅)。各コマの人物らしさ(0..1)を GPU 上の (N,高さ,幅) で返す"""
     m = load()['birefnet']
-    x = torch.from_numpy(cv2.resize(rgb, (1024, 1024))).to(DEV).permute(2, 0, 1)[None].float() / 255
-    x = ((x - MEAN.to(DEV)) / STD.to(DEV)).half()
-    p = m(x)[-1].sigmoid()[0, 0].float().cpu().numpy()
-    return cv2.resize(p, (rgb.shape[1], rgb.shape[0]))
+    out = [F.interpolate(m(x[i:i + BATCH].half())[-1].sigmoid().float(), size=size, mode='bilinear', align_corners=False)[:, 0]
+           for i in range(0, len(x), BATCH)]
+    return torch.cat(out)
 
 
-def sam2_chunk(frames, seed):
-    """frames: 区切り内の RGB コマ / seed: 先頭コマの人物の形(bool)。各コマの人物らしさ(0..1)を返す"""
+def sam2_chunk(x, seed, size):
+    """x: prep() の出力 / seed: 先頭コマの人物の形(bool, numpy)。各コマの人物らしさ(0..1)を GPU 上の (N,高さ,幅) で返す"""
     pred = load()['sam2']
-    d = pathlib.Path(tempfile.mkdtemp(prefix='sam2_'))
-    try:
-        for i, f in enumerate(frames):
-            cv2.imwrite(str(d / f'{i:05d}.jpg'), cv2.cvtColor(f, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 95])
-        out = [None] * len(frames)
-        with torch.inference_mode(), torch.autocast(DEV, dtype=torch.bfloat16):
-            st = pred.init_state(video_path=str(d), offload_video_to_cpu=True)
-            pred.add_new_mask(st, frame_idx=0, obj_id=1, mask=seed)
-            for fi, _, logits in pred.propagate_in_video(st):
-                out[fi] = torch.sigmoid(logits[0, 0].float()).cpu().numpy()
-            pred.reset_state(st)
-        return [o if o is not None else np.zeros(frames[0].shape[:2], np.float32) for o in out]
-    finally:
-        shutil.rmtree(d, ignore_errors=True)
+    out = [None] * len(x)
+    with torch.inference_mode(), torch.autocast(DEV, dtype=torch.bfloat16):
+        st = pred.init_state(video_path=(x, *size))  # load() で差し替えた読み込み口に、コマをそのまま渡す
+        pred.add_new_mask(st, frame_idx=0, obj_id=1, mask=seed)
+        for fi, _, logits in pred.propagate_in_video(st):
+            out[fi] = torch.sigmoid(logits[0, 0].float())
+        pred.reset_state(st)
+    return torch.stack([o if o is not None else torch.zeros(size, device=DEV) for o in out])
 
 
 def fill_holes(on):
@@ -271,24 +283,26 @@ def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lam
         timed = align_lyrics(list(lyrics), transcribe(src, dur), dur)
     t_lyrics = time.time()
 
-    bgs = {n: background(w, h, preset, bg_image) for n, (w, h) in OUTPUTS.items()}
+    bgs = {n: torch.from_numpy(background(w, h, preset, bg_image)).to(DEV).float() for n, (w, h) in OUTPUTS.items()}
     layers = {n: {} for n in OUTPUTS}
     encs = {n: encoder(src, out_dir / f'{n}.mp4', w, h, fps, info['audio']) for n, (w, h) in OUTPUTS.items()}
 
     keep = np.zeros((sh, sw), np.uint8)
     done, prev_frame, prev_mask = 0, None, None
 
-    def emit(mask, t):
+    @torch.no_grad()
+    def emit(mask, t):  # 合成は GPU（CPU の numpy だと縦横2本で1コマ約70ms かかっていた）
+        m = torch.from_numpy(mask).to(DEV)[None, None].float()
         for n, (w, h) in OUTPUTS.items():
             s = h / sh  # 人物は高さを合わせて中央に置く（背景は全面）
             dw = round(sw * s)
-            a = cv2.resize(mask.astype(np.float32), (dw, h), interpolation=cv2.INTER_LINEAR)
+            a = F.interpolate(m, size=(h, dw), mode='bilinear', align_corners=False)[0, 0]
             x0 = (w - dw) // 2
-            alpha = np.zeros((h, w), np.float32)
+            alpha = torch.zeros((h, w), device=DEV)
             sx0, dx0 = max(0, -x0), max(0, x0)
             width = min(dw - sx0, w - dx0)
             alpha[:, dx0:dx0 + width] = a[:, sx0:sx0 + width]
-            frame = (bgs[n] * (1 - alpha[..., None])).astype(np.uint8)  # 人物＝真っ黒
+            frame = (bgs[n] * (1 - alpha[..., None])).to(torch.uint8).cpu().numpy()  # 人物＝真っ黒
             line = next((l for l in timed if l['start'] <= t < l['end']), None)
             if line:
                 if line['text'] not in layers[n]:
@@ -298,15 +312,19 @@ def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lam
 
     def process(chunk, overlap):
         nonlocal keep, done, prev_mask
-        b = [birefnet(f) for f in chunk]
-        seed = prev_mask.astype(bool) if overlap else b[0] > 0.5
-        s = sam2_chunk(chunk, seed)
+        x = prep(chunk)
+        b = birefnet(x, (sh, sw))
+        seed = prev_mask.astype(bool) if overlap else (b[0] > 0.5).cpu().numpy()
+        prob = (b + sam2_chunk(x, seed, (sh, sw))) / 2
+        del x, b
+        # 1=人物 / 0=背景 / 2=迷う（前のコマのまま）。GPU で判定して区切りごとにまとめて受け取る
+        state = torch.where(prob > 0.65, 1, torch.where(prob < 0.35, 0, 2)).to(torch.uint8).cpu().numpy()
+        del prob
         for i in range(len(chunk)):
-            prob = (b[i] + s[i]) / 2
-            keep = np.where(prob > 0.65, 1, np.where(prob < 0.35, 0, keep)).astype(np.uint8)  # 迷う画素は前のコマのまま
-            mask = fill_holes(keep.copy())
+            keep = np.where(state[i] == 2, keep, state[i])
             if overlap and i == 0:
                 continue  # 前の区切りの最後のコマ（つなぎ目用）は出力済み
+            mask = fill_holes(keep.copy())
             emit(mask, done / fps)
             done += 1
             prev_mask = mask
