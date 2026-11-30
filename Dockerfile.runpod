@@ -1,0 +1,38 @@
+# シルエット仕上げ: RunPod Serverless（GPU）イメージ
+#
+# RunPod の GitHub 連携は build context を指定できないので、リポジトリのルートに置く
+# （AR-View gaiheki の Dockerfile.runpod と同じ理由）。Dockerfile Path には `Dockerfile.runpod` と入れる。
+# 重みはビルド時に焼き込み、実行時はオフライン（HF_HUB_OFFLINE=1）で動かす。
+
+FROM pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    HF_HOME=/root/.cache/huggingface \
+    MODEL_DIR=/models \
+    SAM2_BUILD_CUDA=0
+
+# ffmpeg: 動画の読み書き / fonts-noto-cjk: 歌詞の日本語フォント / git: SAM2 の取得
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg fonts-noto-cjk git \
+    && rm -rf /var/lib/apt/lists/*
+
+# 版は手元(RTX4090)で検証したものに合わせる。SAM2 は検証時点のコミットに固定
+RUN pip install \
+    runpod==1.7.0 \
+    "transformers==5.24.1" \
+    accelerate \
+    timm==1.0.31 \
+    kornia==0.9.2 \
+    einops==0.8.2 \
+    opencv-python-headless \
+    pillow \
+    "git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4"
+
+WORKDIR /app
+COPY worker/align.py worker/pipeline.py worker/handler.py worker/download_models.py /app/
+RUN python /app/download_models.py
+
+ENV HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1
+
+CMD ["python", "-u", "/app/handler.py"]

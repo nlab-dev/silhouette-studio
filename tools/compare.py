@@ -5,13 +5,16 @@
 各組の並び: 元 | モデル1 | モデル2 | ...  （後処理はアプリと同じ: 迷う画素は前のコマを維持＋内側の穴埋め）
 """
 import argparse
+import os
 import pathlib
 import shutil
+import subprocess
 import tempfile
 import time
 
 import cv2
 import numpy as np
+import imageio_ffmpeg
 import onnxruntime as ort
 import mediapipe as mp
 from mediapipe.tasks.python import BaseOptions, vision
@@ -50,11 +53,98 @@ class RVM:
         return pha[0, 0]
 
 
+class BiRefNet:
+    """高精度の切り抜き（1コマずつ・前後のつながりは見ない）。GPU(torch)で動かす。iPhoneでは重すぎる想定"""
+    def __init__(self, repo='ZhengPeng7/BiRefNet-portrait', size=1024):
+        REV = 'b6561965a70070d9143fd9e558f6ca3c481510db'  # 中身を確認した版に固定（外部コードを実行するため）
+        import torch
+        from transformers import AutoModelForImageSegmentation
+        self.torch, self.size = torch, size
+        self.m = AutoModelForImageSegmentation.from_pretrained(repo, revision=REV, trust_remote_code=True).cuda().eval().half()
+        self.mean = torch.tensor([0.485, 0.456, 0.406], device='cuda').view(1, 3, 1, 1)
+        self.std = torch.tensor([0.229, 0.224, 0.225], device='cuda').view(1, 3, 1, 1)
+
+    def __call__(self, rgb, ts_ms):
+        torch = self.torch
+        x = torch.from_numpy(cv2.resize(rgb, (self.size, self.size))).cuda().permute(2, 0, 1)[None].float() / 255
+        with torch.no_grad():
+            pred = self.m(((x - self.mean) / self.std).half())[-1].sigmoid()
+        return pred[0, 0].float().cpu().numpy()
+
+
+CTX = {}  # 動画全体を先に処理するモデル(SAM2)用: 元動画のパス・開始秒・長さ
+
+
+def resize_long(bgr):
+    h, w = bgr.shape[:2]
+    k = SEG_SIZE / max(h, w)
+    return cv2.resize(bgr, (round(w * k), round(h * k)), interpolation=cv2.INTER_AREA)
+
+
+class SAM2Track:
+    """SAM2: 1コマ目の人物の形を渡し、区間全体で同じ人を追い続ける（前後のつながりを強く使う）。
+    比較のため区間を先にまとめて処理し、__call__ では1コマずつ結果を返す"""
+    def __init__(self, seed_model='multiclass', cfg='configs/sam2.1/sam2.1_hiera_l.yaml', ckpt='sam2.1_hiera_large.pt'):
+        import torch
+        from sam2.build_sam import build_sam2_video_predictor
+        d = pathlib.Path(tempfile.mkdtemp(prefix='sam2_'))
+        cap = cv2.VideoCapture(CTX['src'])
+        cap.set(cv2.CAP_PROP_POS_MSEC, CTX['start'] * 1000)
+        first, n = None, 0
+        while True:
+            ok, bgr = cap.read()
+            t = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
+            if not ok or t > CTX['start'] + CTX['dur']:
+                break
+            small = resize_long(bgr)
+            cv2.imwrite(str(d / f'{n:05d}.jpg'), small, [cv2.IMWRITE_JPEG_QUALITY, 95])
+            first = small if first is None else first
+            n += 1
+        cap.release()
+        # 1コマ目の人物の形は別モデルで自動で作る（人が手で指定する必要はない）。multiclassだとマイクまで含むことがある
+        rgb0 = np.ascontiguousarray(cv2.cvtColor(first, cv2.COLOR_BGR2RGB))
+        seeder = BiRefNet() if seed_model == 'birefnet' else MediaPipeSeg('selfie_multiclass.tflite', True)
+        seed = cv2.resize(seeder(rgb0, 0), (first.shape[1], first.shape[0])) > 0.5
+        t0 = time.perf_counter()
+        pred = build_sam2_video_predictor(cfg, str(MODELS / ckpt), device='cuda')
+        self.masks = [None] * n
+        with torch.inference_mode(), torch.autocast('cuda', dtype=torch.bfloat16):
+            st = pred.init_state(video_path=str(d), offload_video_to_cpu=True)
+            pred.add_new_mask(st, frame_idx=0, obj_id=1, mask=seed)
+            for fi, _, logits in pred.propagate_in_video(st):
+                self.masks[fi] = torch.sigmoid(logits[0, 0].float()).cpu().numpy()
+        self.pre_ms = (time.perf_counter() - t0) * 1000 / max(1, n)
+        shutil.rmtree(d, ignore_errors=True)
+        self.i = 0
+
+    def __call__(self, rgb, ts_ms):
+        m = self.masks[min(self.i, len(self.masks) - 1)]
+        self.i += 1
+        return m if m is not None else np.zeros(rgb.shape[:2], np.float32)
+
+
+class Fusion:
+    """BiRefNet（輪郭が細かい）と SAM2（前後のつながりで安定）の平均"""
+    def __init__(self):
+        self.b, self.s = BiRefNet(), SAM2Track('birefnet')
+        self.pre_ms = self.s.pre_ms
+
+    def __call__(self, rgb, ts_ms):
+        s = self.s(rgb, ts_ms)
+        return (cv2.resize(self.b(rgb, ts_ms), (s.shape[1], s.shape[0])) + s) / 2
+
+
 MODEL_SET = {
     'selfie(v6)': lambda: MediaPipeSeg('selfie.tflite', False),
     'multiclass(v8)': lambda: MediaPipeSeg('selfie_multiclass.tflite', True),
     'RVM': lambda: RVM(),
+    'RVM-large': lambda: RVM('rvm_resnet50_fp32.onnx'),
+    'BiRefNet': lambda: BiRefNet(),
+    'SAM2': lambda: SAM2Track(),
+    'SAM2-bseed': lambda: SAM2Track('birefnet'),
+    'Fusion': lambda: Fusion(),
 }
+DEFAULT_MODELS = 'multiclass(v8),RVM,RVM-large,BiRefNet'
 
 
 def fill_holes(on):
@@ -114,23 +204,31 @@ def main():
     ap.add_argument('--start', type=float, default=0)
     ap.add_argument('--dur', type=float, default=10)
     ap.add_argument('--step', type=float, default=0.1)
-    ap.add_argument('--models', default=','.join(MODEL_SET))
+    ap.add_argument('--models', default=DEFAULT_MODELS, help='候補: ' + ','.join(MODEL_SET))
+    ap.add_argument('--no-video', action='store_true', help='比較動画(mp4)を作らない')
     a = ap.parse_args()
+
+    src = a.video
+    if not src.isascii():  # WindowsのOpenCVは日本語の入ったパスを開けないので、英数字名の一時ファイルにコピーして読む
+        fd, tmp = tempfile.mkstemp(suffix=pathlib.Path(src).suffix, prefix='compare_src_')  # 同時実行でも重ならない名前
+        os.close(fd)
+        shutil.copyfile(src, tmp)
+        src = tmp
+    CTX.update(src=src, start=a.start, dur=a.dur)
 
     names = a.models.split(',')
     models = {n: MODEL_SET[n]() for n in names}
     posts = {n: Post() for n in names}
     stats = {n: {'ms': 0.0, 'flicker': 0.0} for n in names}
-
-    src = a.video
-    if not src.isascii():  # WindowsのOpenCVは日本語の入ったパスを開けないので、英数字名の一時ファイルにコピーして読む
-        tmp = pathlib.Path(tempfile.gettempdir()) / f'compare_src{pathlib.Path(src).suffix}'
-        shutil.copyfile(src, tmp)
-        src = str(tmp)
     cap = cv2.VideoCapture(src)
     if not cap.isOpened():
         raise SystemExit(f'動画を開けません: {a.video}')
     cap.set(cv2.CAP_PROP_POS_MSEC, a.start * 1000)
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30
+    out_dir = pathlib.Path(a.video).resolve().parent / 'out'
+    out_dir.mkdir(exist_ok=True)
+    stem = f'{pathlib.Path(a.video).stem}_{a.start:g}s'
+    ff = None  # 比較動画: 元｜各モデル を横に並べ、元の音を付けてH.264で書き出す（iPhoneでも再生できる形式）
     rows, frames, next_t, bg = [], 0, a.start, None
     while True:
         ok, bgr = cap.read()
@@ -153,20 +251,35 @@ def main():
             if frames > 1:
                 stats[n]['flicker'] += fl
             cells.append((silhouette(on, bg), fl))
+        if not a.no_video:
+            panels = [small.copy()] + [s.copy() for s, _ in cells]
+            for label, pnl in zip(['source'] + names, panels):
+                put(pnl, label, (8, 22), 0.6)
+            frame = np.hstack(panels)
+            frame = frame[:frame.shape[0] // 2 * 2, :frame.shape[1] // 2 * 2]  # H.264は縦横が偶数である必要
+            if ff is None:
+                ff = subprocess.Popen([
+                    imageio_ffmpeg.get_ffmpeg_exe(), '-y', '-loglevel', 'error',
+                    '-f', 'rawvideo', '-pix_fmt', 'bgr24', '-s', f'{frame.shape[1]}x{frame.shape[0]}', '-r', f'{fps}', '-i', '-',
+                    '-ss', f'{a.start}', '-t', f'{a.dur}', '-i', src, '-map', '0:v', '-map', '1:a?',
+                    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '20', '-c:a', 'aac', '-shortest',
+                    str(out_dir / f'{stem}.mp4')], stdin=subprocess.PIPE)
+            ff.stdin.write(frame.tobytes())
         if t >= next_t:
             rows.append((t, thumb(small), [(thumb(s), fl) for s, fl in cells]))
             next_t = (np.floor(t / a.step + 1e-6) + 1) * a.step
     cap.release()
+    if ff:
+        ff.stdin.close()
+        ff.wait()
+        print(out_dir / f'{stem}.mp4')
     if not rows:
         raise SystemExit('指定の区間にコマがありません')
 
-    out_dir = pathlib.Path(a.video).resolve().parent / 'out'
-    out_dir.mkdir(exist_ok=True)
     G, LH, TOP, PER_COL, COLS = 3, 13, 58, 10, 5
     group_w = CW * (len(names) + 1) + G * len(names) + 12
-    header = '  '.join(f'[{i + 1}]{n}: {stats[n]["ms"] / frames:.0f}ms/frame(PC CPU) flicker {stats[n]["flicker"] / max(1, frames - 1):.2f}%'
+    header = '  '.join(f'[{i + 1}]{n}: {stats[n]["ms"] / frames + getattr(models[n], "pre_ms", 0):.0f}ms/frame flicker {stats[n]["flicker"] / max(1, frames - 1):.2f}%'
                        for i, n in enumerate(names))
-    stem = f'{pathlib.Path(a.video).stem}_{a.start:g}s'
     per_page = PER_COL * COLS
     for p in range(0, len(rows), per_page):
         part = rows[p:p + per_page]
