@@ -52,10 +52,12 @@ test('full flow: create → upload → run → progress → done', async (t) => 
   assert.equal(r.status, 202);
   const sent = calls.at(-1);
   assert.equal(sent.url, 'https://api.runpod.ai/v2/ep/run');
-  assert.deepEqual(Object.keys(sent.body.input).sort(), ['background', 'job_id', 'lyrics', 'outputs', 'video_url']);
+  assert.deepEqual(Object.keys(sent.body.input).sort(), ['background', 'job_id', 'keep_mic', 'lyrics', 'mode', 'outputs', 'video_url']);
   assert.equal(sent.body.input.job_id, id);
   assert.deepEqual(sent.body.input.background, { preset: '桜' });
   assert.deepEqual(sent.body.input.lyrics, ['あ', 'い']);
+  assert.equal(sent.body.input.keep_mic, false, '省略時はマイクを残さない');
+  assert.equal(sent.body.input.mode, 'quality', '省略時は高品質');
   assert.match(sent.body.input.outputs.tate, /\/zeni\/out\/.+\/tate\.mp4\?/);
   assert.ok(sent.body.policy.executionTimeout > 0);
   assert.equal((await call('POST', `/api/jobs/${id}/run`, { background: { preset: '桜' } })).status, 409, '二重実行しない');
@@ -83,6 +85,20 @@ test('photo background is passed as a signed GET', async () => {
   await bucket.put(`in/${id}/bg`, new Uint8Array(5));
   assert.equal((await call('POST', `/api/jobs/${id}/run`, { background: { image: true } })).status, 202);
   assert.match(calls.at(-1).body.input.background.image_url, new RegExp(`/zeni/in/${id}/bg\\?`));
+});
+
+test('keep_mic and mode are checked and passed to RunPod', async () => {
+  const { bucket, calls, call } = setup();
+  const id = (await call('POST', '/api/jobs')).body.job_id;
+  await putVideo(bucket, id);
+  const bg = { preset: '夜空' };
+  for (const bad of [{ keep_mic: 'true' }, { keep_mic: 1 }, { keep_mic: null }, { mode: 'turbo' }, { mode: 'QUALITY' }, { mode: 1 }, { mode: null }]) {
+    assert.equal((await call('POST', `/api/jobs/${id}/run`, { background: bg, ...bad })).status, 400, JSON.stringify(bad));
+  }
+  assert.equal(calls.length, 0, '400 のときは RunPod を呼ばない');
+  assert.equal((await call('POST', `/api/jobs/${id}/run`, { background: bg, keep_mic: true, mode: 'fast' })).status, 202);
+  assert.equal(calls.at(-1).body.input.keep_mic, true);
+  assert.equal(calls.at(-1).body.input.mode, 'fast');
 });
 
 test('validates input', async () => {

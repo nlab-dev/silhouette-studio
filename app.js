@@ -6,7 +6,7 @@ const OUTPUTS = [
 ];
 
 const $ = (id) => document.getElementById(id);
-const VERSION = '9'; // 公開するたびに上げる（画面で新旧を見分けるため）
+const VERSION = '10'; // 公開するたびに上げる（画面で新旧を見分けるため）
 $('ver').textContent = `版 ${VERSION}`;
 const setStatus = (msg, warn = false) => { $('status').textContent = msg; $('status').className = warn ? 'warn' : ''; };
 const setProgress = (v) => { $('prog').hidden = v == null; if (v != null) $('prog').value = v; };
@@ -203,7 +203,10 @@ $('go').addEventListener('click', () => busy(async () => {
   if (bgFile) await upload(job.upload.bg, bgFile, '背景の写真');
   setProgress(null);
   setStatus('処理を頼んでいます');
-  await api(`/${job.job_id}/run`, { background: bgFile ? { image: true } : { preset: choice }, lyrics: lines });
+  await api(`/${job.job_id}/run`, {
+    background: bgFile ? { image: true } : { preset: choice }, lyrics: lines,
+    keep_mic: $('keepmic').checked, mode: $('mode').value,
+  });
   await receive(job.job_id);
   const notes = ['できました。下のボタンから写真に保存、または各SNSに共有できます。', '送った動画と完成動画は、クラウドから3日以内に自動で消えます。'];
   if (hadLoc) notes.push('元の動画には位置情報が入っていましたが、完成動画には入っていません。');

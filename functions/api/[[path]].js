@@ -18,6 +18,7 @@
 //   BUCKET                 R2バケット（R2_BUCKET と同じもの）。ジョブの控えと回数の数え上げに使う
 
 const PRESETS = ['夕焼け', '夜空', '青空', 'くもり', '桜'];
+const MODES = ['quality', 'standard', 'fast']; // 仕上がり: 高品質／標準／速い（worker の pipeline.run(mode=...) と合わせる）
 // worker/handler.py の上限と合わせる
 const MAX_VIDEO = 2 * 1024 ** 3;
 const MAX_BG = 50 * 1024 ** 2;
@@ -110,7 +111,7 @@ async function create(env) {
   return json(200, { job_id: id, upload: { video, bg } });
 }
 
-// POST /api/jobs/{id}/run  body: { background: { preset } | { image: true }, lyrics: [..] }
+// POST /api/jobs/{id}/run  body: { background: { preset } | { image: true }, lyrics: [..], keep_mic?: bool, mode?: 'quality'|'standard'|'fast' }
 async function run(env, id, request) {
   const k = keys(id);
   const job = await env.BUCKET.head(k.job);
@@ -125,6 +126,11 @@ async function run(env, id, request) {
   if (lyrics.length > MAX_LINES || lyrics.some((l) => typeof l !== 'string' || l.length > MAX_LINE_LEN)) {
     return json(400, { error: `歌詞は${MAX_LINES}行・1行${MAX_LINE_LEN}文字までです` });
   }
+  // 既定値は「項目が無い」ときだけ。null などは知らない値として断る
+  const keepMic = body?.keep_mic === undefined ? false : body.keep_mic;
+  const mode = body?.mode === undefined ? 'quality' : body.mode;
+  if (typeof keepMic !== 'boolean') return json(400, { error: '「マイクを残す」の指定が違います' });
+  if (!MODES.includes(mode)) return json(400, { error: '「仕上がり」の指定が違います' });
 
   const video = await env.BUCKET.head(k.video);
   if (!video || video.size === 0) return json(400, { error: '動画が届いていません。もう一度お試しください' });
@@ -146,6 +152,8 @@ async function run(env, id, request) {
     outputs: { tate: await r2url(env, 'PUT', k.tate, WORKER_TTL), yoko: await r2url(env, 'PUT', k.yoko, WORKER_TTL) },
     background,
     lyrics,
+    keep_mic: keepMic,
+    mode,
   };
   let res;
   try {
