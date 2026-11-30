@@ -16,7 +16,7 @@ const OUTPUTS = [
 const MIME = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4', 'video/webm'].find((t) => MediaRecorder.isTypeSupported(t));
 
 const $ = (id) => document.getElementById(id);
-const VERSION = '7'; // 公開するたびに上げる（画面で新旧を見分けるため）
+const VERSION = '8'; // 公開するたびに上げる（画面で新旧を見分けるため）
 $('ver').textContent = `版 ${VERSION}`;
 const setStatus = (msg, warn = false) => { $('status').textContent = msg; $('status').className = warn ? 'warn' : ''; };
 const setProgress = (v) => { $('prog').hidden = v == null; if (v != null) $('prog').value = v; };
@@ -139,10 +139,14 @@ function drawLyric(c, text, w, h) {
 async function render(video, actx, timed, debug) {
   setStatus('切り抜きの準備をしています');
   const { FilesetResolver, ImageSegmenter } = await import(`${MP}/vision_bundle.mjs`);
-  const seg = await ImageSegmenter.createFromOptions(await FilesetResolver.forVisionTasks(`${MP}/wasm`), {
-    baseOptions: { modelAssetPath: SEG_MODEL, delegate: 'CPU' }, // iPhoneのGPU経由は値が粗くなる恐れがあるためCPU
+  const fileset = await FilesetResolver.forVisionTasks(`${MP}/wasm`);
+  const make = (delegate) => ImageSegmenter.createFromOptions(fileset, {
+    baseOptions: { modelAssetPath: SEG_MODEL, delegate },
     runningMode: 'VIDEO', outputCategoryMask: false, outputConfidenceMasks: true,
   });
+  // 版7はCPUで1コマ約170ms（iPhone）＝5コマ/秒しか処理できずカクついた。GPUを使い、使えない端末だけCPUに戻す
+  let delegate = 'GPU', seg;
+  try { seg = await make('GPU'); } catch (e) { console.error(e); delegate = 'CPU'; seg = await make('CPU'); }
   const vw = video.videoWidth, vh = video.videoHeight, k = SEG_SIZE / Math.max(vw, vh);
   const sw = Math.round(vw * k), sh = Math.round(vh * k);
   const segCv = Object.assign(document.createElement('canvas'), { width: sw, height: sh });
@@ -255,7 +259,7 @@ async function render(video, actx, timed, debug) {
   for (const o of outs) o.rec.stop();
   seg.close();
   const results = await Promise.all(outs.map(async (o) => ({ ...o, blob: await o.done })));
-  return { results, samples, info: { vw, vh, dur: video.duration, fps: stats.frames / video.duration, ms: stats.ms / (stats.frames || 1), flicker: stats.flicker / (stats.frames || 1) } };
+  return { results, samples, info: { delegate, vw, vh, dur: video.duration, fps: stats.frames / video.duration, ms: stats.ms / (stats.frames || 1), flicker: stats.flicker / (stats.frames || 1) } };
 }
 
 // ---- 比較画像（不具合を伝える用）: 0.1秒ごとのコマを、時間を縦に並べたタイムライン ----
@@ -277,7 +281,7 @@ async function makeTimeline(frames, info) {
     c.fillStyle = '#222'; c.fillRect(0, 0, cv.width, cv.height);
     c.fillStyle = '#fff'; c.font = `15px ${FONT}`;
     c.fillText(`${p + 1}枚目 時間は各列を上→下、列は左→右(1列=1秒)  各組 左=元 右=完成  処理${info.fps.toFixed(1)}コマ/秒 平均${info.ms.toFixed(0)}ms ちらつき平均${info.flicker.toFixed(2)}% 版${VERSION}`, 10, 20);
-    c.fillText(`元${info.vw}x${info.vh} ${info.dur.toFixed(1)}秒  ${navigator.userAgent.slice(0, 110)}`, 10, 42);
+    c.fillText(`元${info.vw}x${info.vh} ${info.dur.toFixed(1)}秒 計算:${info.delegate}  ${navigator.userAgent.slice(0, 100)}`, 10, 42);
     part.forEach((f, i) => {
       const x = 10 + Math.floor(i / 10) * COL, y = TOP + (i % 10) * ROW;
       c.drawImage(f.src, x, y); c.drawImage(f.out, x + CW + G, y);
@@ -290,8 +294,10 @@ async function makeTimeline(frames, info) {
 }
 
 function offer({ label, name, blob, blobs = [blob] }) {
-  const day = new Date().toISOString().slice(0, 10);
-  const files = blobs.map((b, i) => new File([b], `${name}_${day}${blobs.length > 1 ? `_${i + 1}` : ''}.${b.type.split('/')[1].split(';')[0]}`, { type: b.type }));
+  // 保存のたびに名前が重ならないよう、版と日時（秒まで）を入れる 例: hikaku_v8_20261130-191205_1.jpeg
+  const d = new Date(), p2 = (n) => String(n).padStart(2, '0');
+  const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
+  const files = blobs.map((b, i) => new File([b], `${name}_v${VERSION}_${stamp}${blobs.length > 1 ? `_${i + 1}` : ''}.${b.type.split('/')[1].split(';')[0]}`, { type: b.type }));
   const size = blobs.reduce((s, b) => s + b.size, 0);
   const btn = Object.assign(document.createElement('button'), { textContent: `${label} を保存・共有（${(size / 1e6).toFixed(1)}MB${files.length > 1 ? `・${files.length}枚` : ''}）` });
   btn.onclick = async () => {
