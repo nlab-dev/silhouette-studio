@@ -40,11 +40,15 @@ iPhoneのSafariで開き、歌の動画を1本入れると、
 | `cloudflare.env` | `CLOUDFLARE_API_TOKEN` | 設定・公開の作業用 |
 | `app.env` | `PASSPHRASE`（24文字・英数字） | アプリの合言葉。歌い手さんへはここから伝える |
 | `r2.env` | `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` | 署名付きURL用（R2 `zeni-media` だけの読み書き・無期限）。**Pages に投入済みのため手元のファイルは削除済み**。作り直すときは R2 の API トークンを再発行してここへ置き、set-secrets を流す |
-| `runpod.env` | `RUNPOD_ENDPOINT_ID` | エンドポイントを作ったら置く |
+| `runpod.env` | `RUNPOD_ENDPOINT_ID` | RunPod の窓口 `zeni-silhouette` のID（2026-11-30 作成・Pages に投入済み） |
 `RUNPOD_API_KEY` は AR-View の `.env.runpod` から読む（共用・承認済み）。同じファイルの `RUNPOD_ENDPOINT_ID` は AR-View 用なので使わない。
 
+RunPod の窓口 `zeni-silhouette`（2026-11-30 作成。手順は docs/runpod-setup.md）:
+- RTX 4090・最大1台・常時0台・待機10秒・上限2400秒・FlashBoot オン・作業容量50GB・CUDA 12.4以上
+- FlashBoot はアカウントで3窓口までの枠がある（超えると月250ドルの有料枠の案内が出る）。
+  AR-View の予備（`arview-gaiheki-seg`）の FlashBoot を切って枠を空けた（ユーザー承認）
+
 未:
-- `RUNPOD_ENDPOINT_ID`（RunPod のエンドポイントができてから `runpod.env` に置き、`node dev/set-secrets.mjs`）
 - 画面とAPIの公開: `node dev/deploy.mjs --publish`（付けなければ準備だけ）。公開するのは `index.html` と `app.js`、それと `functions/`。
   今の GitHub Pages から `zeni-silhouette.pages.dev` へ移る
 
