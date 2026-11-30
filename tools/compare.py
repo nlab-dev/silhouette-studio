@@ -6,6 +6,8 @@
 """
 import argparse
 import pathlib
+import shutil
+import tempfile
 import time
 
 import cv2
@@ -120,7 +122,12 @@ def main():
     posts = {n: Post() for n in names}
     stats = {n: {'ms': 0.0, 'flicker': 0.0} for n in names}
 
-    cap = cv2.VideoCapture(a.video)
+    src = a.video
+    if not src.isascii():  # WindowsのOpenCVは日本語の入ったパスを開けないので、英数字名の一時ファイルにコピーして読む
+        tmp = pathlib.Path(tempfile.gettempdir()) / f'compare_src{pathlib.Path(src).suffix}'
+        shutil.copyfile(src, tmp)
+        src = str(tmp)
+    cap = cv2.VideoCapture(src)
     if not cap.isOpened():
         raise SystemExit(f'動画を開けません: {a.video}')
     cap.set(cv2.CAP_PROP_POS_MSEC, a.start * 1000)
