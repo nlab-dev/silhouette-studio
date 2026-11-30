@@ -12,7 +12,7 @@ RunPod のアカウントと API キーは AR-View と同じものを使う（20
 ## 手順（RunPod の管理画面。最初の1回だけ人が作る必要がある）
 1. Serverless → **New endpoint** → **Deploy from a GitHub repository**
    - GitHub 連携は AR-View で作成済み。**Edit connection** → GitHub の App 設定 → "Only select repositories" のまま **`silhouette-studio` を追加** → Save
-2. `nlab-dev/silhouette-studio` を選ぶ。Branch は `main`、Dockerfile Path は **`Dockerfile.runpod`**
+2. `nlab-dev/silhouette-studio` を選ぶ。Branch は **`runpod-build`**（公開中の GitHub Pages＝`main` と分けるため）、Dockerfile Path は **`Dockerfile.runpod`**
    - **"Dockerfile found"** と出れば正しい。
    - 🔴 この欄で `Ctrl+A` を押すと、文字の `a` が入る（AR-View で実際に起きた）。
 3. Advanced settings の Build context は既定の `.` のまま → **Next**
