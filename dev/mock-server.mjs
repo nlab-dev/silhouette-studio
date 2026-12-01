@@ -21,7 +21,7 @@ export class MemBucket {
 
 /** RunPodの偽物。/run を受けてから 2秒待機 → lyrics 3秒 → video 6秒 → 完了（元動画を完成品として書く）。
  *  仕上がり(mode)が速いほど video を短くする。log を渡すと受け取った設定を出す */
-const VIDEO_SEC = { quality: 6, standard: 4, fast: 2 };
+const VIDEO_SEC = { quality: 6, max: 8 };
 export function mockRunpod(bucket, realFetch = fetch, log = () => {}) {
   const jobs = new Map();
   return async (url, init = {}) => {

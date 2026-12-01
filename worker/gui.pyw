@@ -20,9 +20,8 @@ OUT_ROOT = HERE.parent / 'output'
 LOG_DIR = OUT_ROOT / 'logs'
 PRESETS = ['夕焼け', '夜空', '青空', 'くもり', '桜']
 # 仕上がり（pipeline.MODES）。時間は RTX4090 の実測（レーン3）
-MODE_LABELS = [('quality', '高品質（1コマ約0.13秒）'),
-               ('standard', '標準（約1.6倍速い・速い動きで手足が少し遅れることがある）'),
-               ('fast', '速い（約2倍速い・速い動きで手足が遅れやすい）')]
+MODE_LABELS = [('quality', '標準（1コマ約0.13秒）'),
+               ('max', '最上級（輪郭がなめらか・時間は標準の約1〜1.4倍）')]
 log = logging.getLogger('silhouette')
 
 

@@ -9,7 +9,7 @@
 // 完成したら元動画はすぐ消す。ログに動画のURLや歌詞を出さない。
 //
 // 環境変数（Pagesの Settings → Variables。*は secret）:
-//   PASSPHRASE*            合言葉（16文字以上のランダム推奨。総当たりの柵はこの長さと下の日次上限）
+//   PASSPHRASE*            合言葉（手打ちしやすさ優先で8文字・小文字と数字31種。失敗回数の制限は無い＝総当たりの柵は長さだけ。狙われたら失敗回数の制限を足す）
 //   RUNPOD_API_KEY*        RUNPOD_ENDPOINT_ID
 //   R2_ACCOUNT_ID          R2_BUCKET            R2_ACCESS_KEY_ID*    R2_SECRET_ACCESS_KEY*
 //   R2_ENDPOINT            任意。手元の模擬R2に向けるときだけ（既定 https://{R2_ACCOUNT_ID}.r2.cloudflarestorage.com）
@@ -18,7 +18,8 @@
 //   BUCKET                 R2バケット（R2_BUCKET と同じもの）。ジョブの控えと回数の数え上げに使う
 
 const PRESETS = ['夕焼け', '夜空', '青空', 'くもり', '桜'];
-const MODES = ['quality', 'standard', 'fast']; // 仕上がり: 高品質／標準／速い（worker の pipeline.run(mode=...) と合わせる）
+const MODES = ['quality', 'max']; // 仕上がり: 標準／最上級（worker の pipeline.run(mode=...) と合わせる）
+const OLD_MODES = ['standard', 'fast']; // 以前の「標準」「速い」。開きっぱなしの古い画面から来たら、今の標準で受ける
 // worker/handler.py の上限と合わせる
 const MAX_VIDEO = 2 * 1024 ** 3;
 const MAX_BG = 50 * 1024 ** 2;
@@ -111,7 +112,7 @@ async function create(env) {
   return json(200, { job_id: id, upload: { video, bg } });
 }
 
-// POST /api/jobs/{id}/run  body: { background: { preset } | { image: true }, lyrics: [..], keep_mic?: bool, mode?: 'quality'|'standard'|'fast' }
+// POST /api/jobs/{id}/run  body: { background: { preset } | { image: true }, lyrics: [..], keep_mic?: bool, mode?: 'quality'|'max' }
 async function run(env, id, request) {
   const k = keys(id);
   const job = await env.BUCKET.head(k.job);
@@ -128,7 +129,7 @@ async function run(env, id, request) {
   }
   // 既定値は「項目が無い」ときだけ。null などは知らない値として断る
   const keepMic = body?.keep_mic === undefined ? false : body.keep_mic;
-  const mode = body?.mode === undefined ? 'quality' : body.mode;
+  const mode = body?.mode === undefined || OLD_MODES.includes(body.mode) ? 'quality' : body.mode;
   if (typeof keepMic !== 'boolean') return json(400, { error: '「マイクを残す」の指定が違います' });
   if (!MODES.includes(mode)) return json(400, { error: '「仕上がり」の指定が違います' });
 
