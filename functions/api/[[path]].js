@@ -9,7 +9,7 @@
 // 完成したら元動画はすぐ消す。ログに動画のURLや歌詞を出さない。
 //
 // 環境変数（Pagesの Settings → Variables。*は secret）:
-//   PASSPHRASE*            合言葉（16文字以上のランダム推奨。総当たりの柵はこの長さと下の日次上限）
+//   PASSPHRASE*            合言葉（手打ちしやすさ優先で8文字・小文字と数字31種。失敗回数の制限は無い＝総当たりの柵は長さだけ。狙われたら失敗回数の制限を足す）
 //   RUNPOD_API_KEY*        RUNPOD_ENDPOINT_ID
 //   R2_ACCOUNT_ID          R2_BUCKET            R2_ACCESS_KEY_ID*    R2_SECRET_ACCESS_KEY*
 //   R2_ENDPOINT            任意。手元の模擬R2に向けるときだけ（既定 https://{R2_ACCOUNT_ID}.r2.cloudflarestorage.com）
