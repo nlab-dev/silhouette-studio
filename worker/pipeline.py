@@ -277,13 +277,17 @@ STD = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
 BATCH = 4  # BiRefNet を何コマまとめて回すか（RTX4090 で 1→4 で約1割速い。8 は速くならずメモリだけ増える）
 # 速さの切り替え。birefnet_step / sam2_step: 何コマおきにそのモデルで計算するか（間のコマは前後から直線で補う。0=使わない）
 # res: BiRefNet に渡す画像の一辺（SAM2 は 1024 固定なので、SAM2 を使うときは 1024 のまま）
+# seg: 人物の形を計算する長辺(px)。edge: 元のコマの明暗に輪郭を吸い付ける（下の refine）
+# max_fps: AI で計算するのは1秒にこのコマ数まで（60fps の動画は1コマおき。4分・60fps を毎コマだと約46分でクラウドの40分の上限を超える）。
+#   輪郭の吸い付けと全画素の判定は毎コマ行う
 MODES = {
+    'max': {'birefnet_step': 1, 'sam2_step': 1, 'res': 1024, 'seg': 1920, 'edge': True, 'max_fps': 30},
     'quality': {'birefnet_step': 1, 'sam2_step': 1, 'res': 1024},
-    'standard': {'birefnet_step': 2, 'sam2_step': 2, 'res': 1024},
-    'fast': {'birefnet_step': 3, 'sam2_step': 3, 'res': 1024},
 }
-# 実測（RTX4090、20秒の歌・33秒のダンス、高品質との形の差＝変化した画素の平均）:
-#   quality 0.13-0.14秒/コマ / standard 0.08秒・歌 0.10%・ダンス 0.89% / fast 0.06-0.08秒・歌 0.15%・ダンス 1.21%
+# 画面の名前: quality＝「標準」/ max＝「最上級」（2026-12-01 に一段ずつ上げた。以前の standard・fast は廃止）
+# max の実測（RTX4090）: 30fps のダンス 0.19秒/コマ（quality 0.14）/ 60fps の歌 0.13秒/コマ（1コマおき計算のため）
+# 以前の実測（RTX4090、20秒の歌・33秒のダンス、quality との形の差＝変化した画素の平均。standard/fast は今は無い）:
+#   quality 0.13-0.14秒/コマ / 旧standard 0.08秒・歌 0.10%・ダンス 0.89% / fast 0.06-0.08秒・歌 0.15%・ダンス 1.21%
 #   間引くと、速い動きのコマで手足が1コマ前の位置に残る（歌の動画ではほぼ出ない）。
 #   SAM2 を外すと背景の横長の物を人物と取り違える（歌 0.8%）ので使わない。
 #   BiRefNet だけ間引く（birefnet_step 2, sam2_step 1）は差が小さい（歌 0.05%・ダンス 0.23%）が 1割強しか速くならない。
@@ -355,6 +359,19 @@ def between(p, idx, n):
     return p[k] * (1 - w) + p[k + 1] * w
 
 
+@torch.no_grad()
+def refine(m, rgb, r=6, eps=1e-4, sharp=4):
+    """輪郭を元のコマの明暗の境目に吸い付ける（ガイデッドフィルタ）→ 再びくっきりさせ、境目だけ1〜2画素なめらかにする。
+    m: GPU 上の (1,1,H,W) 0/1 / rgb: 同じ大きさの HxWx3 uint8。白い壁に白い服のような明暗差の無い所は元の輪郭のまま
+    （吸い付けただけだとそこがぼやけるので、sharp 倍して 0..1 に切り戻す。静止画の比較で決めた）"""
+    I = torch.from_numpy(rgb).to(DEV).float().mean(-1)[None, None] / 255
+    box = lambda a: F.avg_pool2d(a, 2 * r + 1, stride=1, padding=r, count_include_pad=False)
+    mI, mp = box(I), box(m)
+    a = (box(I * m) - mI * mp) / (box(I * I) - mI * mI + eps)
+    b = mp - a * mI
+    return ((box(a) * I + box(b) - 0.5) * sharp + 0.5).clamp(0, 1)
+
+
 def fill_holes(on):
     """上・左・右の端につながらない背景＝輪郭の内側の穴を黒にする（アプリの mask.js と同じ）"""
     _, lab = cv2.connectedComponents((on == 0).astype(np.uint8), connectivity=4)
@@ -365,7 +382,7 @@ def fill_holes(on):
 
 # ---------- 本体 ----------
 def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lambda stage, p: None, mode='quality', keep_mic=False):
-    """mode: 'quality'（高品質・既定）/ 'standard'（標準）/ 'fast'（速い）。中身は MODES
+    """mode: 'quality'（標準・既定）/ 'max'（最上級）。中身は MODES
     keep_mic: マイク・スタンド・ポップガードも人と一緒に黒く残す（worker/props.py）"""
     cfg = MODES[mode]
     assert cfg['res'] == 1024 or not cfg['sam2_step'], 'SAM2 は 1024 の入力しか受けない'
@@ -377,7 +394,7 @@ def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lam
     out_dir.mkdir(parents=True, exist_ok=True)
     info = probe(src)
     fps, dur = info['fps'], info['duration']
-    k = SEG_LONG / max(info['w'], info['h'])
+    k = cfg.get('seg', SEG_LONG) / max(info['w'], info['h'])
     sw, sh = round(info['w'] * k / 2) * 2, round(info['h'] * k / 2) * 2
     total = max(1, int(dur * fps))
 
@@ -410,8 +427,10 @@ def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lam
     done, prev_frame, prev_mask, prev_props = 0, None, None, []
 
     @torch.no_grad()
-    def emit(mask, t):  # 合成は GPU（CPU の numpy だと縦横2本で1コマ約70ms かかっていた）
+    def emit(mask, t, rgb=None):  # 合成は GPU（CPU の numpy だと縦横2本で1コマ約70ms かかっていた）
         m = torch.from_numpy(mask).to(DEV)[None, None].float()
+        if rgb is not None:
+            m = refine(m, rgb)
         for n, (w, h) in OUTPUTS.items():
             s = h / sh  # 人物は高さを合わせて中央に置く（背景は全面）
             dw = round(sw * s)
@@ -434,6 +453,8 @@ def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lam
                 raise
 
     bstep, sstep = cfg['birefnet_step'], cfg['sam2_step']
+    if cfg.get('max_fps') and fps > cfg['max_fps'] * 1.1:
+        bstep = sstep = max(bstep, round(fps / cfg['max_fps']))
     # 区切りの中の時間配分の目安（RTX4090 実測 ms/コマ: BiRefNet 64 / SAM2 47 / 合成と書き出し 25）。進み具合の表示だけに使う
     cost = [64 / bstep, 47 / sstep if sstep else 0, 25]
     cost = [c / sum(cost) for c in cost]
@@ -477,7 +498,7 @@ def run(src, out_dir, preset='夕焼け', bg_image=None, lyrics=(), progress=lam
             prev_mask = mask  # 次の区切りの人物の種（マイク類は含めない）
             if pmask is not None:
                 mask = mask | pmask[i]
-            emit(mask, done / fps)
+            emit(mask, done / fps, chunk[i] if cfg.get('edge') else None)
             done += 1
             at(2, (i + 1) / n)
         progress('video', min(1.0, done / total))

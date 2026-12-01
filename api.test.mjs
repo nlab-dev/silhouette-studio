@@ -96,9 +96,13 @@ test('keep_mic and mode are checked and passed to RunPod', async () => {
     assert.equal((await call('POST', `/api/jobs/${id}/run`, { background: bg, ...bad })).status, 400, JSON.stringify(bad));
   }
   assert.equal(calls.length, 0, '400 のときは RunPod を呼ばない');
-  assert.equal((await call('POST', `/api/jobs/${id}/run`, { background: bg, keep_mic: true, mode: 'fast' })).status, 202);
+  assert.equal((await call('POST', `/api/jobs/${id}/run`, { background: bg, keep_mic: true, mode: 'max' })).status, 202);
   assert.equal(calls.at(-1).body.input.keep_mic, true);
-  assert.equal(calls.at(-1).body.input.mode, 'fast');
+  assert.equal(calls.at(-1).body.input.mode, 'max');
+  const id2 = (await call('POST', '/api/jobs')).body.job_id;
+  await putVideo(bucket, id2);
+  assert.equal((await call('POST', `/api/jobs/${id2}/run`, { background: bg, mode: 'fast' })).status, 202, '古い画面の「速い」');
+  assert.equal(calls.at(-1).body.input.mode, 'quality', '古い指定は今の標準で受ける');
 });
 
 test('validates input', async () => {

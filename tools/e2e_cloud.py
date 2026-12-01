@@ -70,7 +70,7 @@ def main():
     ap.add_argument('--base', default='https://zeni-silhouette.pages.dev')
     ap.add_argument('--bg', default='夜空')
     ap.add_argument('--lyrics')
-    ap.add_argument('--mode', default='quality', choices=['quality', 'standard', 'fast'])
+    ap.add_argument('--mode', default='quality', choices=['quality', 'max'])
     ap.add_argument('--keep-mic', action='store_true')
     ap.add_argument('--keys', default=str(KEYS))
     ap.add_argument('--timeout-min', type=float, default=60)

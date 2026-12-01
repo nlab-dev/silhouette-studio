@@ -6,7 +6,7 @@
     "outputs": { "tate": "R2 の署名付きPUT", "yoko": "R2 の署名付きPUT" },
     "background": { "preset": "夕焼け|夜空|青空|くもり|桜" } または { "image_url": "R2 の署名付きGET" },
     "lyrics": ["1行目", ...],
-    "mode": "quality|standard|fast"（省略時 quality）, "keep_mic": true|false（省略時 false） }
+    "mode": "quality|max"（標準／最上級。省略時 quality）, "keep_mic": true|false（省略時 false） }
   { "warmup": true } … モデルを読み込んで待機させるだけ
 
 出力: { ok, duration, stats, lyrics_lines } / 失敗時 { ok: false, error }
